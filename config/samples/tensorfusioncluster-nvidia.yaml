@@ -45,7 +45,7 @@ spec:
           remoteModeImage: tensorfusion/tensor-fusion-client:v2.25.0
         hypervisor:
           image: docker.io/tensorfusion/tensor-fusion-hypervisor:latest
-          vectorImage: docker.m.daocloud.io/timberio/vector:latest-alpine
+          vectorImage: docker.m.daocloud.io/timberio/vector:0.56.0-alpine
           podTemplate:
             template:
               spec:
@@ -91,7 +91,7 @@ spec:
                   - name: TF_LICENSE
                     value: '<your-license>'
                   - name: TF_LICENSE_SIGN
-                    value: <your-license-signature>
+                    value: '<your-license-signature>'
                   name: tensorfusion-worker
                   resources:
                     limits:

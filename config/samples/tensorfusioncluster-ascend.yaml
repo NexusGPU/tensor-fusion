@@ -42,7 +42,7 @@ spec:
             spec: {}
         hypervisor:
           image: docker.io/tensorfusion/tensor-fusion-hypervisor:2.15.1
-          vectorImage: docker.1ms.run/timberio/vector:latest-alpine
+          vectorImage: docker.1ms.run/timberio/vector:0.56.0-alpine
           podTemplate:
             template:
               metadata:
@@ -88,7 +88,7 @@ spec:
                   - name: TF_LICENSE
                     value: '<your-license>'
                   - name: TF_LICENSE_SIGN
-                    vaule: <your-license-signature>
+                    value: '<your-license-signature>'
                   name: tensorfusion-worker
                   resources:
                     limits:

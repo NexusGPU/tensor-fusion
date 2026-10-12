@@ -81,7 +81,7 @@ spec:
                   runAsGroup: 0
                   runAsUser: 0
           portNumber: 8001
-          vectorImage: docker.m.daocloud.io/timberio/vector:latest-alpine
+          vectorImage: docker.m.daocloud.io/timberio/vector:0.56.0-alpine
         nodeDiscovery:
           image: docker.m.daocloud.io/tensorfusion/tensor-fusion-node-discovery:latest
           podTemplate:
@@ -105,7 +105,7 @@ spec:
                   - name: TF_LICENSE
                     value: '<your-license>'
                   - name: TF_LICENSE_SIGN
-                    value: <your-license-signature>
+                    value: '<your-license-signature>'
                   name: tensorfusion-worker
                   resources:
                     limits:
@@ -215,7 +215,7 @@ spec:
                     type: File
                   name: host-npu-smi
           portNumber: 8001
-          vectorImage: docker.1ms.run/timberio/vector:latest-alpine
+          vectorImage: docker.1ms.run/timberio/vector:0.56.0-alpine
         worker:
           image: rgpu-work:latest
           podTemplate:
@@ -228,7 +228,7 @@ spec:
                   - name: TF_LICENSE
                     value: '<your-license>'
                   - name: TF_LICENSE_SIGN
-                    vaule: <your-license-signature>
+                    value: '<your-license-signature>'
                   name: tensorfusion-worker
                   resources:
                     limits:
@@ -391,7 +391,7 @@ spec:
                   runAsGroup: 0
                   runAsUser: 0
           portNumber: 8001
-          vectorImage: docker.m.daocloud.io/timberio/vector:latest-alpine
+          vectorImage: docker.m.daocloud.io/timberio/vector:0.56.0-alpine
         worker:
           image: rgpu-work:latest
           podTemplate:
@@ -502,7 +502,7 @@ spec:
                   runAsGroup: 0
                   runAsUser: 0
           portNumber: 8001
-          vectorImage: docker.m.daocloud.io/timberio/vector:latest-alpine
+          vectorImage: docker.m.daocloud.io/timberio/vector:0.56.0-alpine
         nodeDiscovery:
           image: docker.m.daocloud.io/tensorfusion/tensor-fusion-node-discovery:latest
           podTemplate:
