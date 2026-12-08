@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/NexusGPU/tensor-fusion/pkg/constants"
@@ -31,6 +32,7 @@ import (
 	"github.com/samber/lo"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 	pluginapi "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
 )
@@ -55,8 +57,17 @@ type DevicePlugin struct {
 	deviceController framework.DeviceController
 	allocateWorker   func(context.Context, *api.WorkerInfo) (*api.WorkerAllocation, error)
 	kubeletClient    *PodCacheManager
-	// allocatedContainerDevices replaces the kubelet pod-resources query in tests.
+	checkpointPath   string
+	// allocatedContainerDevices replaces the per-pod kubelet pod-resources query in tests.
 	allocatedContainerDevices func(ctx context.Context, namespace, name string) (map[string][]string, error)
+	// allocatedPodDevices replaces the node-wide kubelet pod-resources query in tests.
+	allocatedPodDevices func(ctx context.Context) (map[types.NamespacedName]map[string][]string, error)
+
+	podResourcesMu   sync.Mutex
+	podResourcesConn *grpc.ClientConn
+
+	servedMu      sync.Mutex
+	servedDevices map[string][][]string // workerUID -> distinct sorted DevicesIds sets already returned by Allocate
 
 	server            *grpc.Server
 	socketPath        string
@@ -152,6 +163,12 @@ func (dp *DevicePlugin) Start() error {
 
 // Stop stops the device plugin
 func (dp *DevicePlugin) Stop() error {
+	dp.podResourcesMu.Lock()
+	if dp.podResourcesConn != nil {
+		_ = dp.podResourcesConn.Close()
+		dp.podResourcesConn = nil
+	}
+	dp.podResourcesMu.Unlock()
 	if dp.server != nil {
 		dp.server.Stop()
 	}
@@ -311,9 +328,10 @@ func (dp *DevicePlugin) Allocate(
 			containerIdx,
 			podIndexFull,
 		)
-		// Get worker info from kubelet client using pod index
-		// This will automatically check for duplicate indices and fail fast if found
-		workerInfo, err := dp.kubeletClient.getWorkerInfoForAllocationByIndex(ctx, podIndexFull)
+		// Resolve the unique unallocated worker Pod claiming this resource and
+		// index, excluding Pods whose claiming containers kubelet already
+		// allocated under different DevicesIds.
+		workerInfo, err := dp.resolveWorkerForAllocation(ctx, podIndexFull, containerReq.DevicesIds)
 		if err != nil {
 			klog.Errorf("Failed to get worker info for pod index %d: %v", podIndexFull, err)
 			return nil, fmt.Errorf("failed to get worker info for pod index %d: %w", podIndexFull, err)
@@ -337,6 +355,8 @@ func (dp *DevicePlugin) Allocate(
 			klog.Errorf("Failed to resolve devices of a container of worker %s: %v", workerInfo.WorkerUID, err)
 			return nil, err
 		}
+
+		dp.recordServedAllocation(workerInfo.WorkerUID, containerReq.DevicesIds)
 
 		containerResp := &pluginapi.ContainerAllocateResponse{
 			Envs: envs,

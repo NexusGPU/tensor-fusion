@@ -287,7 +287,7 @@ func TestDevicePluginCancellationRemovesPendingWorkerSubscription(t *testing.T) 
 	require.Eventually(t, func() bool {
 		b.podCacher.subscribersMu.RLock()
 		defer b.podCacher.subscribersMu.RUnlock()
-		return len(b.podCacher.indexSubscribers[1]) == 1
+		return len(b.podCacher.indexSubscribers[1])+len(b.podCacher.changeSubscribers[1]) == 1
 	}, time.Second, time.Millisecond)
 	cancel()
 	select {
@@ -298,6 +298,7 @@ func TestDevicePluginCancellationRemovesPendingWorkerSubscription(t *testing.T) 
 	}
 	b.podCacher.subscribersMu.RLock()
 	require.Empty(t, b.podCacher.indexSubscribers)
+	require.Empty(t, b.podCacher.changeSubscribers)
 	b.podCacher.subscribersMu.RUnlock()
 }
 

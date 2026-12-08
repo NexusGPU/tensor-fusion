@@ -266,6 +266,12 @@ func main() {
 		os.Exit(1)
 	}
 	_ = indexAllocator.SetupWithManager(ctx, mgr)
+	utils.SetWorkerPodIndexAllocator(func(podName string) (int, error) {
+		if !indexAllocator.IsLeader {
+			return 0, nil
+		}
+		return indexAllocator.AssignIndex(podName)
+	})
 
 	// Initialize GPU allocator and set up watches
 	allocator, portAllocator := startTensorFusionAllocators(ctx, mgr, indexAllocator)

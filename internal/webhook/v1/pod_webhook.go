@@ -22,6 +22,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"strconv"
@@ -714,7 +715,6 @@ func (m *TensorFusionPodMutator) patchTFClient(
 	return patches, nil
 }
 
-//nolint:unused
 func (m *TensorFusionPodMutator) assignDeviceAllocationIndex(ctx context.Context, pod *corev1.Pod) int {
 	var index int
 	var indexErr error
@@ -727,24 +727,53 @@ func (m *TensorFusionPodMutator) assignDeviceAllocationIndex(ctx context.Context
 	if m.indexAllocator != nil && m.indexAllocator.IsLeader {
 		index, indexErr = m.indexAllocator.AssignIndex(podIdentifier)
 		if indexErr != nil {
-			log := log.FromContext(ctx)
-			log.Error(indexErr, "failed to assign index for pod", "pod", podIdentifier)
-			index = 0
+			index = randomFallbackPodIndex()
+			log.FromContext(ctx).Error(indexErr,
+				"failed to assign index for pod on leader, using random fallback index",
+				"pod", podIdentifier, "fallbackIndex", index)
 		}
 	} else if m.indexAllocator != nil && !m.indexAllocator.IsLeader {
-		// If not leader, get index from leader via HTTP API (similar to port allocation)
-		// This ensures global increment across distributed webhook instances
-		index, indexErr = m.assignIndexFromLeader(ctx, pod)
-		if indexErr != nil {
-			log := log.FromContext(ctx)
-			log.Error(indexErr, "failed to assign index from leader", "pod", podIdentifier)
-			index = 0
+		// If not leader, get index from leader via HTTP API with brief retries to
+		// ride out rolling-upgrade leader failovers.
+		retryBackoffs := []time.Duration{0, 100 * time.Millisecond, 250 * time.Millisecond}
+		for attempt, delay := range retryBackoffs {
+			if delay > 0 {
+				timer := time.NewTimer(delay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					indexErr = ctx.Err()
+				case <-timer.C:
+				}
+				if indexErr != nil {
+					break
+				}
+			}
+			index, indexErr = m.assignIndexFromLeader(ctx, pod)
+			if indexErr == nil && index > 0 {
+				break
+			}
+			if attempt < len(retryBackoffs)-1 {
+				log.FromContext(ctx).V(1).Info("retrying index assignment from leader",
+					"pod", podIdentifier, "attempt", attempt+1, "error", indexErr)
+			}
+		}
+		if indexErr != nil || index <= 0 {
+			// Avoid collapsing all fallback pods onto constant index 1 (index_0: 1).
+			index = randomFallbackPodIndex()
+			log.FromContext(ctx).Error(indexErr,
+				"failed to assign index from leader after retries, using random fallback index",
+				"pod", podIdentifier, "fallbackIndex", index)
 		}
 	} else {
-		// No allocator available, use 0 as fallback
-		index = 0
+		// No allocator configured; pick a random slot rather than constant 1.
+		index = randomFallbackPodIndex()
 	}
 	return index
+}
+
+func randomFallbackPodIndex() int {
+	return rand.IntN(constants.IndexKeyLength*constants.IndexModLength) + 1
 }
 
 // Convert the strategic merge patch to JSON

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -43,11 +44,14 @@ type IndexAllocator struct {
 	podIndexMap map[types.NamespacedName]indexIdentifier
 
 	asyncCheckingMap map[types.NamespacedName]struct{}
+
+	releaseCallbacks []func(nodeName string, index int)
 }
 
 type indexIdentifier struct {
 	nodeName string
 	index    int
+	podUID   types.UID
 }
 
 func NewIndexAllocator(ctx context.Context, client client.Client) (*IndexAllocator, error) {
@@ -75,11 +79,36 @@ func (s *IndexAllocator) SetupWithManager(ctx context.Context, mgr manager.Manag
 	readyCh := make(chan struct{}, 1)
 	_ = mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
 		<-mgr.Elected()
+		// Start from a random offset upon leader election so restarts or
+		// failovers do not immediately collide on index 1 (index_0: 1).
+		maxIndex := int64(constants.IndexModLength * constants.IndexKeyLength)
+		atomic.StoreInt64(&s.currentIndex, rand.Int64N(maxIndex))
 		s.IsLeader = true
 		readyCh <- struct{}{}
 		return nil
 	}))
 	return readyCh
+}
+
+// RegisterIndexReleaseCallback registers a callback invoked whenever a
+// node-level pod index slot is released.
+func (s *IndexAllocator) RegisterIndexReleaseCallback(cb func(nodeName string, index int)) {
+	if cb == nil {
+		return
+	}
+	s.storeMutex.Lock()
+	defer s.storeMutex.Unlock()
+	s.releaseCallbacks = append(s.releaseCallbacks, cb)
+}
+
+func (s *IndexAllocator) notifyIndexReleased(nodeName string, index int) {
+	s.storeMutex.RLock()
+	callbacks := make([]func(string, int), len(s.releaseCallbacks))
+	copy(callbacks, s.releaseCallbacks)
+	s.storeMutex.RUnlock()
+	for _, cb := range callbacks {
+		cb(nodeName, index)
+	}
 }
 
 // AssignIndex assigns a temporary index (1-128) for Pod-to-DevicePlugin communication
@@ -130,8 +159,11 @@ func (s *IndexAllocator) ReconcileLockState(pod *v1.Pod) {
 			}
 			occupiedPod, exists := indexQueue[index]
 			if !exists || occupiedPod == podMeta {
-				s.trackPodIndexLocked(podMeta, pod.Spec.NodeName, index)
+				oldNode, oldIndex, releasedOld := s.trackPodIndexLocked(podMeta, pod.UID, pod.Spec.NodeName, index)
 				s.storeMutex.Unlock()
+				if releasedOld {
+					s.notifyIndexReleased(oldNode, oldIndex)
+				}
 				if !indexAllocated {
 					// Pending pods without the index annotation still need the async patch loop.
 					s.AsyncCheckNodeIndexAvailableAndAssign(pod, index)
@@ -140,7 +172,7 @@ func (s *IndexAllocator) ReconcileLockState(pod *v1.Pod) {
 			}
 			s.storeMutex.Unlock()
 
-			if !s.tryReleaseStaleOccupant(occupiedPod, pod.Spec.NodeName, index) {
+			if !s.tryReleaseStaleOccupant(occupiedPod, pod.Spec.NodeName, index, true) {
 				log.FromContext(s.ctx).Error(
 					fmt.Errorf("pod index conflict"),
 					"can not reconcile index lock, more than one pending pods occupy the same index",
@@ -158,16 +190,17 @@ func (s *IndexAllocator) ReconcileLockState(pod *v1.Pod) {
 
 func (s *IndexAllocator) RemoveNodeIndexQueueForPod(namespacedName types.NamespacedName) {
 	s.storeMutex.Lock()
-	defer s.storeMutex.Unlock()
-
 	indexIdentifier, exists := s.podIndexMap[namespacedName]
 	if !exists {
+		s.storeMutex.Unlock()
 		return
 	}
+	released := false
 	if indexQueue, exists := s.nodeIndexQueue[indexIdentifier.nodeName]; exists {
 		if val, exists := indexQueue[indexIdentifier.index]; exists {
 			if val.Namespace == namespacedName.Namespace && val.Name == namespacedName.Name {
 				delete(indexQueue, indexIdentifier.index)
+				released = true
 				log.FromContext(s.ctx).Info("Removed pod from node index queue after pod running/stopped/deleted", "pod", namespacedName, "index", indexIdentifier.index)
 			}
 		}
@@ -176,11 +209,46 @@ func (s *IndexAllocator) RemoveNodeIndexQueueForPod(namespacedName types.Namespa
 		}
 	}
 	delete(s.podIndexMap, namespacedName)
+	s.storeMutex.Unlock()
+
+	if released {
+		s.notifyIndexReleased(indexIdentifier.nodeName, indexIdentifier.index)
+	}
+}
+
+// IsNodeIndexOccupiedByOther reports whether another pod currently holds index
+// on nodeName. This is a fast, non-mutating check intended for scheduler Score.
+func (s *IndexAllocator) IsNodeIndexOccupiedByOther(pod *v1.Pod, nodeName string, index int) bool {
+	if nodeName == "" || index <= 0 {
+		return false
+	}
+	podMeta := types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}
+	s.storeMutex.RLock()
+	defer s.storeMutex.RUnlock()
+	indexQueue := s.nodeIndexQueue[nodeName]
+	if indexQueue == nil {
+		return false
+	}
+	occupiedPod, exists := indexQueue[index]
+	return exists && occupiedPod != podMeta
+}
+
+// IsReady reports whether the initial Pod-to-index state has been synchronized.
+func (s *IndexAllocator) IsReady() bool {
+	select {
+	case <-s.initializedCh:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *IndexAllocator) CheckNodeIndexAndTryOccupy(pod *v1.Pod, index int) bool {
+	return s.TryOccupyNodeIndex(pod, pod.Spec.NodeName, index)
+}
+
+func (s *IndexAllocator) TryOccupyNodeIndex(pod *v1.Pod, nodeName string, index int) bool {
 	<-s.initializedCh
-	nodeName := pod.Spec.NodeName
 	if nodeName == "" {
 		// should not happen, unscheduled pod
 		return false
@@ -206,13 +274,18 @@ func (s *IndexAllocator) CheckNodeIndexAndTryOccupy(pod *v1.Pod, index int) bool
 		// Atomically check and occupy index
 		occupiedPod, exists := indexQueue[index]
 		if !exists || occupiedPod == podMeta {
-			s.trackPodIndexLocked(podMeta, nodeName, index)
+			oldNode, oldIndex, releasedOld := s.trackPodIndexLocked(podMeta, pod.UID, nodeName, index)
 			s.storeMutex.Unlock()
+			if releasedOld {
+				s.notifyIndexReleased(oldNode, oldIndex)
+			}
 			return true
 		}
 		s.storeMutex.Unlock()
 
-		if !s.tryReleaseStaleOccupant(occupiedPod, nodeName, index) {
+		// Do not wake external waiters when releasing a stale occupant here:
+		// this caller immediately loops to claim the freed slot.
+		if !s.tryReleaseStaleOccupant(occupiedPod, nodeName, index, false) {
 			return false
 		}
 	}
@@ -253,7 +326,7 @@ func (s *IndexAllocator) AsyncCheckNodeIndexAvailableAndAssign(pod *v1.Pod, inde
 			Factor:   1.4,
 			Jitter:   0.1,
 			Steps:    math.MaxInt32,
-			Cap:      60 * time.Minute,
+			Cap:      1 * time.Minute,
 		}, func(err error) bool {
 			return true
 		}, func() error {
@@ -268,14 +341,14 @@ func (s *IndexAllocator) AsyncCheckNodeIndexAvailableAndAssign(pod *v1.Pod, inde
 			if utils.IsPodStopped(latestPod) {
 				return nil
 			}
-			// Skip if index is already assigned or no annotation
-			if latestPod.Annotations == nil || latestPod.Annotations[constants.PodIndexAnnotation] != "" {
-				if utils.IsPodRunning(latestPod) {
-					log.FromContext(s.ctx).Info("[WARNING] pod is running without index allocation hypervisor may not working",
-						"pod", latestPod.Name, "node", latestPod.Spec.NodeName)
-					return nil
-				}
-				// else do nothing, may caused by duplicated reconciling
+			// Skip if index annotation is already assigned.
+			if latestPod.Annotations != nil && latestPod.Annotations[constants.PodIndexAnnotation] != "" {
+				return nil
+			}
+			if utils.IsPodRunning(latestPod) {
+				log.FromContext(s.ctx).Info("[WARNING] pod is running without index allocation hypervisor may not working",
+					"pod", latestPod.Name, "node", latestPod.Spec.NodeName)
+				return nil
 			}
 
 			if !s.CheckNodeIndexAndTryOccupy(latestPod, index) {
@@ -297,7 +370,22 @@ func (s *IndexAllocator) AsyncCheckNodeIndexAvailableAndAssign(pod *v1.Pod, inde
 	}()
 }
 
-func (s *IndexAllocator) trackPodIndexLocked(podMeta types.NamespacedName, nodeName string, index int) {
+func (s *IndexAllocator) trackPodIndexLocked(
+	podMeta types.NamespacedName, podUID types.UID, nodeName string, index int,
+) (oldNode string, oldIndex int, releasedOld bool) {
+	if prev, exists := s.podIndexMap[podMeta]; exists && (prev.nodeName != nodeName || prev.index != index) {
+		if prevQueue, ok := s.nodeIndexQueue[prev.nodeName]; ok {
+			if cur, ok := prevQueue[prev.index]; ok && cur == podMeta {
+				delete(prevQueue, prev.index)
+				oldNode = prev.nodeName
+				oldIndex = prev.index
+				releasedOld = true
+			}
+			if len(prevQueue) == 0 {
+				delete(s.nodeIndexQueue, prev.nodeName)
+			}
+		}
+	}
 	indexQueue := s.nodeIndexQueue[nodeName]
 	if indexQueue == nil {
 		indexQueue = make(map[int]types.NamespacedName, 8)
@@ -307,15 +395,23 @@ func (s *IndexAllocator) trackPodIndexLocked(podMeta types.NamespacedName, nodeN
 	s.podIndexMap[podMeta] = indexIdentifier{
 		nodeName: nodeName,
 		index:    index,
+		podUID:   podUID,
 	}
+	return oldNode, oldIndex, releasedOld
 }
 
-func (s *IndexAllocator) tryReleaseStaleOccupant(occupiedPod types.NamespacedName, nodeName string, index int) bool {
+func (s *IndexAllocator) tryReleaseStaleOccupant(
+	occupiedPod types.NamespacedName, nodeName string, index int, notify bool,
+) bool {
 	ctx := log.IntoContext(s.ctx, log.FromContext(s.ctx).WithValues(
 		"occupiedPod", occupiedPod,
 		"node", nodeName,
 		"index", index,
 	))
+
+	s.storeMutex.RLock()
+	recordedUID := s.podIndexMap[occupiedPod].podUID
+	s.storeMutex.RUnlock()
 
 	livePod := &v1.Pod{}
 	if err := s.Client.Get(ctx, occupiedPod, livePod); err != nil {
@@ -323,18 +419,25 @@ func (s *IndexAllocator) tryReleaseStaleOccupant(occupiedPod types.NamespacedNam
 			log.FromContext(ctx).Error(err, "failed to verify index occupant")
 			return false
 		}
-		s.releaseSpecificIndexOccupancy(occupiedPod, nodeName, index)
+		s.releaseSpecificIndexOccupancy(occupiedPod, nodeName, index, notify)
 		log.FromContext(ctx).Info("released stale index occupant because pod no longer exists")
 		return true
 	}
 
-	if livePod.Spec.NodeName != nodeName || utils.IsPodRunning(livePod) || utils.IsPodStopped(livePod) || !livePod.DeletionTimestamp.IsZero() {
-		s.releaseSpecificIndexOccupancy(occupiedPod, nodeName, index)
+	// A pod that acquired the lock in Permit/PreBind before Bind completes (or
+	// before the informer cache observes its binding) still has Spec.NodeName == "".
+	// Treat an empty NodeName as still active rather than stale; only a non-empty
+	// mismatched NodeName proves the pod is scheduled elsewhere.
+	uidChanged := recordedUID != "" && livePod.UID != "" && livePod.UID != recordedUID
+	boundElsewhere := livePod.Spec.NodeName != "" && livePod.Spec.NodeName != nodeName
+	if uidChanged || boundElsewhere || utils.IsPodRunning(livePod) || utils.IsPodStopped(livePod) || !livePod.DeletionTimestamp.IsZero() {
+		s.releaseSpecificIndexOccupancy(occupiedPod, nodeName, index, notify)
 		log.FromContext(ctx).Info(
 			"released stale index occupant after verifying pod is no longer active on node",
 			"phase", livePod.Status.Phase,
 			"deleting", !livePod.DeletionTimestamp.IsZero(),
 			"actualNode", livePod.Spec.NodeName,
+			"uidChanged", uidChanged,
 		)
 		return true
 	}
@@ -342,13 +445,15 @@ func (s *IndexAllocator) tryReleaseStaleOccupant(occupiedPod types.NamespacedNam
 	return false
 }
 
-func (s *IndexAllocator) releaseSpecificIndexOccupancy(occupiedPod types.NamespacedName, nodeName string, index int) {
+func (s *IndexAllocator) releaseSpecificIndexOccupancy(
+	occupiedPod types.NamespacedName, nodeName string, index int, notify bool,
+) {
 	s.storeMutex.Lock()
-	defer s.storeMutex.Unlock()
-
+	released := false
 	if indexQueue, exists := s.nodeIndexQueue[nodeName]; exists {
 		if current, ok := indexQueue[index]; ok && current == occupiedPod {
 			delete(indexQueue, index)
+			released = true
 		}
 		if len(indexQueue) == 0 {
 			delete(s.nodeIndexQueue, nodeName)
@@ -357,5 +462,10 @@ func (s *IndexAllocator) releaseSpecificIndexOccupancy(occupiedPod types.Namespa
 
 	if mapped, exists := s.podIndexMap[occupiedPod]; exists && mapped.nodeName == nodeName && mapped.index == index {
 		delete(s.podIndexMap, occupiedPod)
+	}
+	s.storeMutex.Unlock()
+
+	if released && notify {
+		s.notifyIndexReleased(nodeName, index)
 	}
 }
