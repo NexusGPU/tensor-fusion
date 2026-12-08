@@ -65,7 +65,23 @@ type GPUFit struct {
 	// allocatorSync holds the wake-ups that wait for the allocator's store to
 	// catch up with a GPU event; see wakeAfterAllocatorSync.
 	allocatorSync allocatorSyncState
+
+	// indexWaiters tracks Pods parked in Permit waiting for a (node, index) slot
+	// to become free so they are woken immediately on index release.
+	indexWaitMu  sync.Mutex
+	indexWaiters map[nodeIndexKey][]types.UID
 }
+
+type nodeIndexKey struct {
+	nodeName string
+	index    int
+}
+
+const (
+	indexPermitWaitTimeout      = 60 * time.Second
+	EventReasonPodIndexWaiting  = "PodIndexWaiting"
+	EventReasonPodIndexConflict = "PodIndexConflict"
+)
 
 type GPUSchedulingStateData struct {
 	// PreFilter stage compose valid nodes and their GPUs.
@@ -98,6 +114,11 @@ type GPUSchedulingStateData struct {
 
 	// Gang scheduling info for Permit stage
 	GangWaitingInfo *gang.WaitingPodInfo
+
+	// Pod index lock acquired during Permit/PreBind for cleanup in Unreserve
+	IndexOccupied bool
+	IndexNodeName string
+	IndexValue    int
 }
 
 func (p *GPUSchedulingStateData) Clone() fwk.StateData {
@@ -143,8 +164,13 @@ func NewWithDeps(allocator *gpuallocator.GpuAllocator, indexAllocator *indexallo
 			gangManager:    gangManager,
 			ctx:            ctx,
 			client:         client,
+			indexWaiters:   make(map[nodeIndexKey][]types.UID),
 		}
 		lh.Info("Created new GPUFit plugin", "plugin", c)
+
+		if indexAllocator != nil {
+			indexAllocator.RegisterIndexReleaseCallback(c.onNodeIndexReleased)
+		}
 
 		// Set framework handle on gang manager so it can call Allow/Reject on waiting pods
 		if gangManager != nil {
@@ -783,6 +809,15 @@ func (s *GPUFit) Score(
 	if !ok {
 		return 0, fwk.NewStatus(fwk.Unschedulable, "not valid node")
 	}
+	// Prefer nodes where this pod's index is not already occupied by another
+	// Pending pod. Returning 0 lowers the node's rank without rejecting it
+	// (avoiding Unschedulable / spurious autoscaler scale-up on single-node pools).
+	if s.indexAllocator != nil {
+		if index, err := utils.ParsePodIndexResourceClaim(pod); err == nil &&
+			s.indexAllocator.IsNodeIndexOccupiedByOther(pod, nodeInfo.Node().Name, index) {
+			return 0, nil
+		}
+	}
 	// normalize to 0-100, when node has more GPUs but filtered out,
 	// should consider it as 100 when strategy is compact_first, and consider as 0 when is low_load_first
 	sum := 0
@@ -956,67 +991,212 @@ func (s *GPUFit) PostFilter(ctx context.Context, _ fwk.CycleState, pod *v1.Pod, 
 	return nil, fwk.NewStatus(fwk.Unschedulable, fmt.Sprintf("gang group %s rejected: member unschedulable", config.GroupKey))
 }
 
-// Permit implements the gang scheduling logic
+// Permit implements gang scheduling and node-level pod index serialization so a
+// Pod never reaches Bind while another Pending Pod occupies the same index on
+// the target node.
 func (s *GPUFit) Permit(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodeName string) (*fwk.Status, time.Duration) {
 	if !utils.IsTensorFusionWorker(pod) {
 		return fwk.NewStatus(fwk.Success, "skip for non tensor-fusion mode"), 0
 	}
 
-	if s.gangManager == nil {
-		return fwk.NewStatus(fwk.Success, "gang manager not initialized"), 0
-	}
-
-	// Get alloc request for gang info
-	allocRequestRaw, err := state.Read(CycleStateAllocateRequest)
-	if err != nil {
-		return fwk.NewStatus(fwk.Error, "failed to read alloc request: "+err.Error()), 0
-	}
-	allocReq := allocRequestRaw.(*tfv1.AllocRequest)
-
-	// Get scheduling result for GPU info
 	schedulingResultRaw, err := state.Read(CycleStateGPUSchedulingResult)
 	if err != nil {
 		return fwk.NewStatus(fwk.Error, "failed to read scheduling result: "+err.Error()), 0
 	}
 	schedulingResult := schedulingResultRaw.(*GPUSchedulingStateData)
 
-	// Call gang manager Permit
-	status, waitTime, waitingInfo := s.gangManager.Permit(ctx, pod, nodeName, allocReq)
-	gangConfig := s.gangManager.ParseGangConfig(pod)
-
-	if waitingInfo != nil {
-		s.logger.Info("Permit stage: checking gang scheduling", "pod", pod.Name, "node", nodeName, "group", gangConfig.GroupKey)
-	}
-
-	// Store waiting info in state for later use (e.g., Unreserve)
-	schedulingResult.GangWaitingInfo = waitingInfo
-	state.Write(CycleStateGPUSchedulingResult, schedulingResult)
-
-	switch status {
-	case gang.PermitAllow:
-		if waitingInfo == nil {
-			return fwk.NewStatus(fwk.Success, "gang scheduling not enabled"), 0
+	if s.gangManager != nil {
+		// Get alloc request for gang info
+		allocRequestRaw, err := state.Read(CycleStateAllocateRequest)
+		if err != nil {
+			return fwk.NewStatus(fwk.Error, "failed to read alloc request: "+err.Error()), 0
 		}
-		s.logger.Info("Gang scheduling: all members ready, proceeding", "pod", pod.Name, "group", gangConfig.GroupKey)
-		s.fh.EventRecorder().Eventf(pod, pod, v1.EventTypeNormal, gang.EventReasonGangScheduled,
-			"Gang scheduling complete", "All gang members ready for group %s", gangConfig.GroupKey)
-		return fwk.NewStatus(fwk.Success, "gang scheduling complete"), 0
+		allocReq := allocRequestRaw.(*tfv1.AllocRequest)
 
-	case gang.PermitWait:
-		s.logger.Info("Gang scheduling: waiting for members", "pod", pod.Name, "group", gangConfig.GroupKey, "waitTime", waitTime)
-		s.fh.EventRecorder().Eventf(pod, pod, v1.EventTypeNormal, gang.EventReasonGangWaiting,
-			"Waiting for gang members", "Waiting for other members in group %s", gangConfig.GroupKey)
-		return fwk.NewStatus(fwk.Wait, "waiting for gang members"), waitTime
+		// Call gang manager Permit
+		status, waitTime, waitingInfo := s.gangManager.Permit(ctx, pod, nodeName, allocReq)
+		gangConfig := s.gangManager.ParseGangConfig(pod)
 
-	case gang.PermitReject:
-		s.logger.Info("Gang scheduling: rejected (timeout or insufficient members)", "pod", pod.Name, "group", gangConfig.GroupKey)
-		s.fh.EventRecorder().Eventf(pod, pod, v1.EventTypeWarning, gang.EventReasonGangTimeout,
-			"Gang scheduling timeout", "Gang scheduling timeout for group %s", gangConfig.GroupKey)
-		return fwk.NewStatus(fwk.Unschedulable, "gang scheduling timeout"), 0
+		if waitingInfo != nil {
+			s.logger.Info("Permit stage: checking gang scheduling", "pod", pod.Name, "node", nodeName, "group", gangConfig.GroupKey)
+		}
 
-	default:
-		return fwk.NewStatus(fwk.Error, "unknown permit status"), 0
+		// Store waiting info in state for later use (e.g., Unreserve)
+		schedulingResult.GangWaitingInfo = waitingInfo
+		state.Write(CycleStateGPUSchedulingResult, schedulingResult)
+
+		switch status {
+		case gang.PermitAllow:
+			if waitingInfo != nil {
+				s.logger.Info("Gang scheduling: all members ready, proceeding", "pod", pod.Name, "group", gangConfig.GroupKey)
+				s.fh.EventRecorder().Eventf(pod, pod, v1.EventTypeNormal, gang.EventReasonGangScheduled,
+					"Gang scheduling complete", "All gang members ready for group %s", gangConfig.GroupKey)
+				return fwk.NewStatus(fwk.Success, "gang scheduling complete"), 0
+			}
+			// Gang scheduling not enabled for this Pod; fall through to index Permit check.
+
+		case gang.PermitWait:
+			s.logger.Info("Gang scheduling: waiting for members", "pod", pod.Name, "group", gangConfig.GroupKey, "waitTime", waitTime)
+			s.fh.EventRecorder().Eventf(pod, pod, v1.EventTypeNormal, gang.EventReasonGangWaiting,
+				"Waiting for gang members", "Waiting for other members in group %s", gangConfig.GroupKey)
+			return fwk.NewStatus(fwk.Wait, "waiting for gang members"), waitTime
+
+		case gang.PermitReject:
+			s.logger.Info("Gang scheduling: rejected (timeout or insufficient members)", "pod", pod.Name, "group", gangConfig.GroupKey)
+			s.fh.EventRecorder().Eventf(pod, pod, v1.EventTypeWarning, gang.EventReasonGangTimeout,
+				"Gang scheduling timeout", "Gang scheduling timeout for group %s", gangConfig.GroupKey)
+			return fwk.NewStatus(fwk.Unschedulable, "gang scheduling timeout"), 0
+
+		default:
+			return fwk.NewStatus(fwk.Error, "unknown permit status"), 0
+		}
 	}
+
+	return s.permitPodIndex(pod, nodeName, schedulingResult)
+}
+
+func recordPodIndexState(schedulingResult *GPUSchedulingStateData, nodeName string, index int, occupied bool) {
+	if schedulingResult == nil {
+		return
+	}
+	schedulingResult.IndexNodeName = nodeName
+	schedulingResult.IndexValue = index
+	schedulingResult.IndexOccupied = occupied
+}
+
+func (s *GPUFit) releaseOccupiedIndex(schedulingResult *GPUSchedulingStateData, pod *v1.Pod) {
+	if s.indexAllocator == nil {
+		return
+	}
+	s.indexAllocator.RemoveNodeIndexQueueForPod(client.ObjectKeyFromObject(pod))
+	if schedulingResult != nil {
+		schedulingResult.IndexOccupied = false
+	}
+}
+
+func (s *GPUFit) permitPodIndex(
+	pod *v1.Pod, nodeName string, schedulingResult *GPUSchedulingStateData,
+) (*fwk.Status, time.Duration) {
+	if s.indexAllocator == nil {
+		return fwk.NewStatus(fwk.Success, "index allocator not configured"), 0
+	}
+	// Avoid blocking the synchronous scheduling cycle before initial index sync
+	// completes; PreBind runs in the async binding goroutine and enforces the lock.
+	if !s.indexAllocator.IsReady() {
+		return fwk.NewStatus(fwk.Success, "index allocator not ready yet"), 0
+	}
+	index, err := utils.ParsePodIndexResourceClaim(pod)
+	if err != nil {
+		// Let PreBind report the malformed index claim.
+		return fwk.NewStatus(fwk.Success, ""), 0
+	}
+	if s.indexAllocator.TryOccupyNodeIndex(pod, nodeName, index) {
+		recordPodIndexState(schedulingResult, nodeName, index, true)
+		return fwk.NewStatus(fwk.Success, ""), 0
+	}
+
+	key := nodeIndexKey{nodeName: nodeName, index: index}
+	s.registerIndexWaiter(key, pod.UID)
+	// Re-check after registration to close the race with a concurrent release.
+	if s.indexAllocator.TryOccupyNodeIndex(pod, nodeName, index) {
+		s.removeIndexWaiter(key, pod.UID)
+		recordPodIndexState(schedulingResult, nodeName, index, true)
+		return fwk.NewStatus(fwk.Success, ""), 0
+	}
+
+	recordPodIndexState(schedulingResult, nodeName, index, false)
+	s.logger.Info("Permit stage: waiting for pod index to become free on node",
+		"pod", pod.Name, "node", nodeName, "index", index)
+	if s.fh != nil && s.fh.EventRecorder() != nil {
+		s.fh.EventRecorder().Eventf(pod, pod, v1.EventTypeNormal, EventReasonPodIndexWaiting,
+			"Waiting for pod index on node",
+			"Index %d is currently occupied by another Pending Pod on node %s", index, nodeName)
+	}
+	return fwk.NewStatus(fwk.Wait, fmt.Sprintf("waiting for pod index %d on node %s", index, nodeName)), indexPermitWaitTimeout
+}
+
+func (s *GPUFit) registerIndexWaiter(key nodeIndexKey, uid types.UID) {
+	s.indexWaitMu.Lock()
+	defer s.indexWaitMu.Unlock()
+	if s.indexWaiters == nil {
+		s.indexWaiters = make(map[nodeIndexKey][]types.UID)
+	}
+	if !slices.Contains(s.indexWaiters[key], uid) {
+		s.indexWaiters[key] = append(s.indexWaiters[key], uid)
+	}
+}
+
+func (s *GPUFit) removeIndexWaiter(key nodeIndexKey, uid types.UID) {
+	s.indexWaitMu.Lock()
+	defer s.indexWaitMu.Unlock()
+	waiters := s.indexWaiters[key]
+	if len(waiters) == 0 {
+		return
+	}
+	filtered := slices.DeleteFunc(waiters, func(id types.UID) bool { return id == uid })
+	if len(filtered) == 0 {
+		delete(s.indexWaiters, key)
+	} else {
+		s.indexWaiters[key] = filtered
+	}
+}
+
+func (s *GPUFit) onNodeIndexReleased(nodeName string, index int) {
+	if s.fh == nil {
+		return
+	}
+	key := nodeIndexKey{nodeName: nodeName, index: index}
+	if s.tryWakeOneIndexWaiter(key) {
+		return
+	}
+	// A pod may have registered as a waiter just before returning Wait from Permit,
+	// so framework.GetWaitingPod(uid) can briefly return nil until the framework
+	// inserts it into waitingPods. Retry briefly while waiters remain registered.
+	s.indexWaitMu.Lock()
+	hasWaiters := len(s.indexWaiters[key]) > 0
+	s.indexWaitMu.Unlock()
+	if !hasWaiters {
+		return
+	}
+	go func() {
+		for _, delay := range []time.Duration{20 * time.Millisecond, 50 * time.Millisecond, 100 * time.Millisecond, 200 * time.Millisecond} {
+			timer := time.NewTimer(delay)
+			select {
+			case <-s.ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			if s.tryWakeOneIndexWaiter(key) {
+				return
+			}
+			s.indexWaitMu.Lock()
+			stillWaiting := len(s.indexWaiters[key]) > 0
+			s.indexWaitMu.Unlock()
+			if !stillWaiting {
+				return
+			}
+		}
+	}()
+}
+
+// tryWakeOneIndexWaiter wakes the first registered waiter that the scheduler
+// framework has already placed in waitingPods. Waiters not yet visible to
+// GetWaitingPod are kept registered so a short retry (or Unreserve cleanup)
+// does not drop an in-flight Permit return.
+func (s *GPUFit) tryWakeOneIndexWaiter(key nodeIndexKey) bool {
+	s.indexWaitMu.Lock()
+	waiters := append([]types.UID(nil), s.indexWaiters[key]...)
+	s.indexWaitMu.Unlock()
+
+	for _, uid := range waiters {
+		if wp := s.fh.GetWaitingPod(uid); wp != nil {
+			s.removeIndexWaiter(key, uid)
+			wp.Allow(Name)
+			return true
+		}
+	}
+	return false
 }
 
 // Unreserve is the framework's failure-path callback for any failure between
@@ -1033,6 +1213,12 @@ func (s *GPUFit) Unreserve(ctx context.Context, state fwk.CycleState, pod *v1.Po
 		schedulingResult := schedulingResultRaw.(*GPUSchedulingStateData)
 		if s.gangManager != nil && schedulingResult.GangWaitingInfo != nil {
 			s.gangManager.Unreserve(ctx, pod)
+		}
+		if schedulingResult.IndexValue > 0 {
+			s.removeIndexWaiter(nodeIndexKey{nodeName: schedulingResult.IndexNodeName, index: schedulingResult.IndexValue}, pod.UID)
+		}
+		if schedulingResult.IndexOccupied {
+			s.releaseOccupiedIndex(schedulingResult, pod)
 		}
 	} else {
 		s.logger.Error(err, "failed to read gpu scheduling result on unreserve", "pod", pod.Name)
@@ -1102,10 +1288,23 @@ func (s *GPUFit) PreBind(ctx context.Context, state fwk.CycleState, pod *v1.Pod,
 		return fwk.NewStatus(fwk.Error, "parse pod index: "+err.Error())
 	}
 
-	indexAvailable := s.indexAllocator.CheckNodeIndexAndTryOccupy(pod, index)
+	if !s.indexAllocator.TryOccupyNodeIndex(pod, nodeName, index) {
+		// Never Bind a Pod without holding its node-level index lock: kubelet
+		// calls DevicePlugin.Allocate immediately on Bind, and an overlapping
+		// Pending occupant on the same index would risk cross-allocating GPUs.
+		s.logger.Info("Pod index is occupied on node in PreBind, rolling back commit to retry",
+			"pod", pod.Name, "node", nodeName, "index", index)
+		s.fh.EventRecorder().Eventf(pod, pod, v1.EventTypeWarning, EventReasonPodIndexConflict,
+			"Pod index occupied on node",
+			"Index %d is currently occupied by another Pending Pod on node %s; retrying", index, nodeName)
+		_ = s.allocator.Rollback(string(pod.UID))
+		return fwk.NewStatus(fwk.Error, fmt.Sprintf("pod index %d is occupied on node %s", index, nodeName))
+	}
+	recordPodIndexState(schedulingResult, nodeName, index, true)
 
 	patchAnnotations := map[string]any{
 		constants.GPUDeviceIDsAnnotation: gpuIDs,
+		constants.PodIndexAnnotation:     strconv.Itoa(index),
 	}
 	allocRequestRaw, allocRequestErr := state.Read(CycleStateAllocateRequest)
 	if allocRequestErr == nil {
@@ -1115,21 +1314,13 @@ func (s *GPUFit) PreBind(ctx context.Context, state fwk.CycleState, pod *v1.Pod,
 			allocRequest.Limit.ComputePercent.IsZero() {
 			percent, percentErr := effectiveHardSMPercent(allocRequest.Limit.Tflops, committedGPUs)
 			if percentErr != nil {
+				s.releaseOccupiedIndex(schedulingResult, pod)
 				_ = s.allocator.Rollback(string(pod.UID))
 				return fwk.NewStatus(fwk.Error, "calculate hard SM percent: "+percentErr.Error())
 			}
 			patchAnnotations[constants.EffectiveHardSMPercentAnnotation] = strconv.FormatUint(uint64(percent), 10)
 		}
 	}
-	if indexAvailable {
-		patchAnnotations[constants.PodIndexAnnotation] = strconv.Itoa(index)
-	}
-	// If the index is not immediately available we defer the asynchronous
-	// patch-and-assign goroutine until AFTER the main annotation patch
-	// succeeds. Starting it here would race with a possible rollback below:
-	// if the main patch fails we Rollback the allocator, but a goroutine
-	// already in flight could still patch a pod-index annotation onto a
-	// pod whose GPU allocation no longer exists.
 
 	// Partition template annotation in partitioned mode.
 	if allocRequestRaw, err := state.Read(CycleStateAllocateRequest); err == nil {
@@ -1163,9 +1354,7 @@ func (s *GPUFit) PreBind(ctx context.Context, state fwk.CycleState, pod *v1.Pod,
 		allocRequest := allocRequestRaw.(*tfv1.AllocRequest)
 		if allocRequest.Isolation == tfv1.IsolationModeShared {
 			if err := addSharedLegacyResourceAnnotations(patchAnnotations, pod, committedGPUs); err != nil {
-				if indexAvailable {
-					s.indexAllocator.RemoveNodeIndexQueueForPod(client.ObjectKeyFromObject(pod))
-				}
+				s.releaseOccupiedIndex(schedulingResult, pod)
 				_ = s.allocator.Rollback(string(pod.UID))
 				return fwk.NewStatus(fwk.Error, "prepare shared legacy resources: "+err.Error())
 			}
@@ -1177,12 +1366,7 @@ func (s *GPUFit) PreBind(ctx context.Context, state fwk.CycleState, pod *v1.Pod,
 	patchBytes, err := json.Marshal(map[string]any{"metadata": map[string]any{"annotations": patchAnnotations}})
 	if err != nil {
 		s.logger.Error(err, "failed to marshal patch operations", "pod", pod.Name)
-		if indexAvailable {
-			s.indexAllocator.RemoveNodeIndexQueueForPod(types.NamespacedName{
-				Namespace: pod.Namespace,
-				Name:      pod.Name,
-			})
-		}
+		s.releaseOccupiedIndex(schedulingResult, pod)
 		_ = s.allocator.Rollback(string(pod.UID))
 		return fwk.NewStatus(fwk.Error, "marshal patch: "+err.Error())
 	}
@@ -1206,31 +1390,13 @@ func (s *GPUFit) PreBind(ctx context.Context, state fwk.CycleState, pod *v1.Pod,
 		s.logger.Error(patchErr, "failed to patch pod annotations in PreBind", "pod", pod.Name)
 		s.fh.EventRecorder().Eventf(pod, pod, v1.EventTypeWarning, "GPUDeviceAllocatedFailed",
 			"Attach GPU device ID info failed", "Can not add GPU device IDs: "+gpuIDs)
-		if indexAvailable {
-			s.indexAllocator.RemoveNodeIndexQueueForPod(types.NamespacedName{
-				Namespace: pod.Namespace,
-				Name:      pod.Name,
-			})
-		}
+		s.releaseOccupiedIndex(schedulingResult, pod)
 		_ = s.allocator.Rollback(string(pod.UID))
 		return fwk.NewStatus(fwk.Error, "patch pod annotations: "+patchErr.Error())
 	}
 
 	s.fh.EventRecorder().Eventf(pod, pod, v1.EventTypeNormal, "GPUDeviceAllocated",
 		"Attach GPU device ID info", "Attach TensorFusion GPU device IDs to Pod: "+gpuIDs)
-
-	// Now that the gpu-device-ids annotation is durably patched and the
-	// allocator commit is final, it is safe to kick off the async pod-index
-	// patcher. Doing this before the main patch would race with the rollback
-	// path above.
-	if !indexAvailable {
-		s.logger.Info("Index is not available on node, spawn a goroutine to patch it asynchronously",
-			"pod", pod.Name, "node", nodeName, "index", index)
-		s.fh.EventRecorder().Eventf(pod, pod, v1.EventTypeNormal, "PodIndexAllocationPending",
-			"Pod index allocation pending",
-			fmt.Sprintf("Index %d will be patched into pod after released by other pod on the same node: %s", index, nodeName))
-		s.indexAllocator.AsyncCheckNodeIndexAvailableAndAssign(pod, index)
-	}
 	return fwk.NewStatus(fwk.Success, "")
 }
 

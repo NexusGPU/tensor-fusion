@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,6 +20,7 @@ import (
 	"github.com/NexusGPU/tensor-fusion/pkg/hypervisor/framework"
 	"github.com/google/uuid"
 	"github.com/samber/lo"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/rest"
@@ -41,8 +44,10 @@ type KubeletBackend struct {
 	nodeName       string
 	checkpointPath string
 
-	workers   map[string]*api.WorkerInfo
-	workersMu sync.RWMutex
+	workers          map[string]*api.WorkerInfo
+	workersMu        sync.RWMutex
+	mismatchReported map[string]struct{}
+	mismatchResolved map[string][]string
 
 	subscribers   map[string]struct{}
 	subscribersMu sync.Mutex
@@ -121,6 +126,7 @@ func (b *KubeletBackend) Start() error {
 	// Create and start device plugin
 	b.devicePlugins = NewDevicePlugins(b.ctx, b.deviceController, b.allocateWorkerDevices, b.podCacher)
 	for _, devicePlugin := range b.devicePlugins {
+		devicePlugin.checkpointPath = b.checkpointPath
 		if err := devicePlugin.Start(); err != nil {
 			return err
 		}
@@ -241,11 +247,20 @@ func (b *KubeletBackend) RegisterWorkerUpdateHandler(handler framework.WorkerCha
 	return nil
 }
 
+type pendingPodEvent struct {
+	namespace string
+	podName   string
+	podUID    string
+	reason    string
+	message   string
+}
+
 // reconcileWorkers serializes the snapshot with callbacks. Deletions run before
 // additions so a same-name replacement cannot inherit the previous worker.
 func (b *KubeletBackend) reconcileWorkers(handler framework.WorkerChangeHandler) {
+	var pendingEvents []pendingPodEvent
+
 	b.workersMu.Lock()
-	defer b.workersMu.Unlock()
 	pods := b.podCacher.GetAllPods()
 	confirmed := b.checkpointedWorkers()
 	removed := make(map[string]*api.WorkerInfo)
@@ -275,6 +290,8 @@ func (b *KubeletBackend) reconcileWorkers(handler framework.WorkerChangeHandler)
 			handler.OnRemove(info)
 		}
 		delete(b.workers, uid)
+		delete(b.mismatchReported, uid)
+		delete(b.mismatchResolved, uid)
 	}
 	for uid, pod := range pods {
 		old, exists := b.workers[uid]
@@ -289,7 +306,19 @@ func (b *KubeletBackend) reconcileWorkers(handler framework.WorkerChangeHandler)
 			info = old.DeepCopy()
 			info.Status = api.WorkerStatusTerminated
 		}
-		info.AllocationConfirmed = confirmed[uid] || (old != nil && old.AllocationConfirmed)
+		cp := confirmed[uid]
+		info.AllocationConfirmed = cp.Confirmed || (old != nil && old.AllocationConfirmed)
+		if info.Status != api.WorkerStatusTerminated {
+			if cp.Confirmed && len(cp.NvidiaDevices) > 0 {
+				if ev := b.reconcileCheckpointDeviceMismatchLocked(info, cp.NvidiaDevices); ev != nil {
+					pendingEvents = append(pendingEvents, *ev)
+				}
+			} else if resolved, ok := b.mismatchResolved[uid]; ok {
+				// Keep the previously resolved actual devices across transient
+				// checkpoint read failures so info.AllocatedDevices does not flap.
+				info.AllocatedDevices = slices.Clone(resolved)
+			}
+		}
 		b.workers[uid] = info
 		if !exists && handler.OnAdd != nil {
 			handler.OnAdd(info)
@@ -297,6 +326,138 @@ func (b *KubeletBackend) reconcileWorkers(handler framework.WorkerChangeHandler)
 			handler.OnUpdate(old, info)
 		}
 	}
+	b.workersMu.Unlock()
+
+	b.emitPendingPodEvents(pendingEvents)
+}
+
+func (b *KubeletBackend) emitPendingPodEvents(pendingEvents []pendingPodEvent) {
+	if len(pendingEvents) == 0 || b.apiClient == nil || b.apiClient.client == nil {
+		return
+	}
+	for _, ev := range pendingEvents {
+		evCtx, cancel := context.WithTimeout(b.ctx, 5*time.Second)
+		if err := b.EmitPodEvent(
+			evCtx, ev.namespace, ev.podName, ev.podUID,
+			corev1.EventTypeWarning, ev.reason, ev.message,
+		); err != nil {
+			klog.Warningf("Failed to emit %s event for %s/%s: %v",
+				ev.reason, ev.namespace, ev.podName, err)
+		}
+		cancel()
+	}
+}
+
+// reconcileCheckpointDeviceMismatchLocked verifies that the full NVIDIA GPUs
+// recorded in kubelet's checkpoint are a subset of the Pod's gpu-ids annotation.
+// MIG, non-NVIDIA vendors, and legacy v1 checkpoints without NVIDIA_VISIBLE_DEVICES
+// are skipped by parseCheckpointNvidiaDevices.
+//
+// When a mismatch is detected, it returns a Warning Event to emit after releasing
+// workersMu, and—only when the worker has not yet established an in-memory
+// allocation—overrides info.AllocatedDevices with the actual checkpointed devices
+// so recoverExistingWorkerAllocation accounts for the GPU the container holds
+// without causing RefreshWorkerInfo to reject updates on already-allocated workers.
+func (b *KubeletBackend) reconcileCheckpointDeviceMismatchLocked(
+	info *api.WorkerInfo, checkpointGPUs []string,
+) *pendingPodEvent {
+	if info == nil || len(checkpointGPUs) == 0 {
+		return nil
+	}
+	annotatedUUIDs := make([]string, 0, len(info.AllocatedDevices))
+	for _, devID := range info.AllocatedDevices {
+		annotatedUUIDs = append(annotatedUUIDs, devID)
+		if b.deviceController != nil {
+			if dev, ok := b.deviceController.GetDevice(devID); ok && dev != nil && dev.UUID != "" {
+				annotatedUUIDs = append(annotatedUUIDs, dev.UUID)
+			}
+		}
+	}
+
+	mismatch := false
+	for _, cpGPU := range checkpointGPUs {
+		if !slices.ContainsFunc(annotatedUUIDs, func(candidate string) bool {
+			return strings.EqualFold(candidate, cpGPU)
+		}) {
+			mismatch = true
+			break
+		}
+	}
+	if !mismatch {
+		return nil
+	}
+
+	resolved := b.resolveDeviceKeysForCheckpointGPUs(checkpointGPUs)
+	msg := fmt.Sprintf(
+		"kubelet checkpoint GPU devices %v do not match Pod annotation gpu-ids %v; recreate Pod %s/%s to re-allocate cleanly",
+		checkpointGPUs, info.AllocatedDevices, info.Namespace, info.WorkerName,
+	)
+	var event *pendingPodEvent
+	if b.mismatchReported == nil {
+		b.mismatchReported = make(map[string]struct{})
+	}
+	if _, alreadyReported := b.mismatchReported[info.WorkerUID]; !alreadyReported {
+		b.mismatchReported[info.WorkerUID] = struct{}{}
+		klog.Errorf("GPU allocation mismatch detected for worker %s/%s (UID %s): %s",
+			info.Namespace, info.WorkerName, info.WorkerUID, msg)
+		event = &pendingPodEvent{
+			namespace: info.Namespace,
+			podName:   info.WorkerName,
+			podUID:    info.WorkerUID,
+			reason:    "GPUDeviceAllocationMismatch",
+			message:   msg,
+		}
+	}
+
+	if len(resolved) == len(checkpointGPUs) {
+		if cached, ok := b.mismatchResolved[info.WorkerUID]; ok {
+			info.AllocatedDevices = slices.Clone(cached)
+		} else if b.allocationController == nil {
+			if b.mismatchResolved == nil {
+				b.mismatchResolved = make(map[string][]string)
+			}
+			b.mismatchResolved[info.WorkerUID] = slices.Clone(resolved)
+			info.AllocatedDevices = resolved
+		} else if _, hasAlloc := b.allocationController.GetWorkerAllocation(info.WorkerUID); !hasAlloc {
+			if b.mismatchResolved == nil {
+				b.mismatchResolved = make(map[string][]string)
+			}
+			b.mismatchResolved[info.WorkerUID] = slices.Clone(resolved)
+			info.AllocatedDevices = resolved
+		}
+	}
+	return event
+}
+
+func (b *KubeletBackend) resolveDeviceKeysForCheckpointGPUs(checkpointGPUs []string) []string {
+	if b.deviceController == nil {
+		return nil
+	}
+	var allDevices []*api.DeviceInfo
+	listed := false
+	resolved := make([]string, 0, len(checkpointGPUs))
+	for _, cpGPU := range checkpointGPUs {
+		lower := strings.ToLower(cpGPU)
+		if dev, ok := b.deviceController.GetDevice(lower); ok && dev != nil {
+			resolved = append(resolved, lower)
+			continue
+		}
+		if dev, ok := b.deviceController.GetDevice(cpGPU); ok && dev != nil {
+			resolved = append(resolved, cpGPU)
+			continue
+		}
+		if !listed {
+			listed = true
+			allDevices, _ = b.deviceController.ListDevices()
+		}
+		for _, dev := range allDevices {
+			if dev != nil && strings.EqualFold(dev.UUID, cpGPU) {
+				resolved = append(resolved, dev.UUID)
+				break
+			}
+		}
+	}
+	return resolved
 }
 
 // allocateWorkerDevices completes shared-memory initialization before returning

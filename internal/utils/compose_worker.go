@@ -4,8 +4,10 @@ import (
 	context "context"
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	tfv1 "github.com/NexusGPU/tensor-fusion/api/v1"
@@ -332,7 +334,7 @@ func AddWorkerConfAfterTemplate(
 
 	// Configure worker container
 	SetWorkerContainerSpec(&spec.Containers[0], workloadProfile, workerConfig, hypervisorConfig, disabledFeatures, false)
-	assignWorkerPodIndexResource(&spec.Containers[0])
+	assignWorkerPodIndexResource(&spec.Containers[0], workload.Name)
 	if workloadProfile != nil {
 		applyProviderRemoteWorkerConfig(spec, workloadProfile.GPUVendor)
 	}
@@ -408,7 +410,7 @@ func AddWorkerConfAfterTemplate(
 	return spec.Containers[0].Name
 }
 
-func assignWorkerPodIndexResource(container *v1.Container) {
+func assignWorkerPodIndexResource(container *v1.Container, workloadName string) {
 	if container == nil || hasPodIndexResourceClaim(container) {
 		return
 	}
@@ -416,7 +418,7 @@ func assignWorkerPodIndexResource(container *v1.Container) {
 		container.Resources.Limits = make(v1.ResourceList)
 	}
 
-	index := nextWorkerPodIndex()
+	index := nextWorkerPodIndex(workloadName)
 	indexKey := fmt.Sprintf("%s%s%x", constants.PodIndexAnnotation, constants.PodIndexDelimiter, index/constants.IndexModLength)
 	indexQuantity := resource.MustParse(strconv.Itoa((index % constants.IndexModLength) + 1))
 	container.Resources.Limits[v1.ResourceName(indexKey)] = indexQuantity
@@ -435,8 +437,36 @@ func hasPodIndexResourceClaim(container *v1.Container) bool {
 	return false
 }
 
-func nextWorkerPodIndex() int {
-	maxIndex := uint32(constants.IndexKeyLength * constants.IndexModLength)
+var (
+	workerPodIndexAllocMu   sync.RWMutex
+	workerPodIndexAllocator func(podName string) (int, error)
+	workerPodIndexInitOnce  sync.Once
+)
+
+// SetWorkerPodIndexAllocator wires remote-worker Pod creation to the shared
+// IndexAllocator so operator-created worker Pods do not collide with webhook
+// Pods on an independent counter.
+func SetWorkerPodIndexAllocator(fn func(podName string) (int, error)) {
+	workerPodIndexAllocMu.Lock()
+	defer workerPodIndexAllocMu.Unlock()
+	workerPodIndexAllocator = fn
+}
+
+func nextWorkerPodIndex(podName string) int {
+	maxIndex := constants.IndexKeyLength * constants.IndexModLength
+	workerPodIndexAllocMu.RLock()
+	alloc := workerPodIndexAllocator
+	workerPodIndexAllocMu.RUnlock()
+	if alloc != nil {
+		if oneBased, err := alloc(podName); err == nil && oneBased >= 1 && oneBased <= maxIndex {
+			return oneBased - 1
+		}
+	}
+	workerPodIndexInitOnce.Do(func() {
+		// Seed the fallback counter once at a random offset when no shared
+		// allocator is active and the counter is still at its zero value.
+		atomic.CompareAndSwapUint32(&workerPodIndexCounter, 0, rand.Uint32N(uint32(maxIndex)))
+	})
 	next := atomic.AddUint32(&workerPodIndexCounter, 1)
-	return int((next - 1) % maxIndex)
+	return int((next - 1) % uint32(maxIndex))
 }

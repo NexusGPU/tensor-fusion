@@ -31,6 +31,14 @@ func (s *stubDeviceController) GetDevice(uuid string) (*api.DeviceInfo, bool) {
 
 func (s *stubDeviceController) GetVendorMountLibs() ([]*api.Mount, error) { return nil, nil }
 
+func (s *stubDeviceController) ListDevices() ([]*api.DeviceInfo, error) {
+	list := make([]*api.DeviceInfo, 0, len(s.devices))
+	for _, d := range s.devices {
+		list = append(list, d)
+	}
+	return list, nil
+}
+
 // multiContainerFixture is a Pod on 4 GPUs whose containers "avatar" and
 // "image" ask for 1 and 3 of them, with the index of the incident that
 // motivated this test (index_4 with 4 dummy devices, Pod index 36).
