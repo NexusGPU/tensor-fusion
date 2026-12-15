@@ -133,6 +133,11 @@ func (e *NodeExpander) expansionProtectionEnded(
 		return "deadline passed"
 	}
 
+	if annotations[expansionProtectedForAnnotation] == reservedReplacementProtectionOwner {
+		// Requested for the workers of another node, not for one pending pod:
+		// the deadline alone ends the protection.
+		return ""
+	}
 	parts := strings.Split(annotations[expansionProtectedForAnnotation], "/")
 	if len(parts) != 3 {
 		return "unreadable pod reference"

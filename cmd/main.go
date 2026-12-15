@@ -504,6 +504,7 @@ func startCustomResourceController(
 		Allocator:  allocator,
 		Scheduler:  sched,
 		KubeClient: kubeClient,
+		Expander:   nodeExpander,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "GPUPoolCompaction")
 		os.Exit(1)

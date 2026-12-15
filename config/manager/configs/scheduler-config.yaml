@@ -58,8 +58,13 @@ profiles:
       # Nodes on reserved capacity (karpenter.sh/capacity-type=reserved) are paid
       # for whether they are used or not. By default workers are placed on them
       # before on-demand and spot nodes, defrag moves workers onto them and never
-      # off them, and node expansion asks for reserved capacity first. Set to
-      # false to ignore the capacity type, as before this option existed.
+      # off them, and node expansion asks for reserved capacity first. Defrag also
+      # empties on-demand and spot nodes onto reserved capacity when they are used
+      # above utilizationThresholdPercent, and when no reserved node has room it
+      # requests one from a Karpenter NodePool that allows reserved capacity; the
+      # request is for reserved capacity only and fails when the reservations are
+      # full. Set to false to ignore the capacity type, as before this option
+      # existed.
       # preferReservedCapacity: true
   - name: GPUNetworkTopologyAware
     args:
