@@ -120,6 +120,14 @@ type defragRunStats struct {
 	MissingPDBNodes  int       `json:"missingPdbNodes"`
 	FreshPodSkips    int       `json:"freshPodSkips"`
 	DeadlineExceeded bool      `json:"deadlineExceeded"`
+	// ReservedReplacements counts the nodes requested on reserved capacity to
+	// take over the workers of a node billed by the hour.
+	ReservedReplacements int `json:"reservedReplacements"`
+
+	// replacementCandidate is the first node billed by the hour whose workers
+	// found no room on the reserved capacity that exists, see
+	// maybeRequestReservedReplacement.
+	replacementCandidate *defragCandidate
 }
 
 // keyed by pool name -> *defragRunStats.
@@ -492,6 +500,11 @@ func (r *GPUPoolCompactionReconciler) runDefragStep(
 	if result.finishReason == defragFinishReasonDeadline {
 		l.Info("defrag deadline exceeded", "remaining", len(candidates)-stats.ProcessedNodes)
 	}
+	if result.finishReason == defragFinishReasonAllSkipped && stats.replacementCandidate != nil {
+		// Nothing could be moved in this step, and at least one node billed by
+		// the hour is stuck only because no node on reserved capacity has room.
+		r.maybeRequestReservedReplacement(ctx, pool, stats.replacementCandidate, stats)
+	}
 	return result
 }
 
@@ -553,6 +566,20 @@ type defragCandidate struct {
 	// (karpenter.sh/capacity-type=reserved). Only set while the scheduler
 	// prefers reserved capacity, see defragCapacityTypeAware.
 	reservedCapacity bool
+	// hourlyBilled: the node is on-demand or spot, by its
+	// karpenter.sh/capacity-type label. Only set while the scheduler prefers
+	// reserved capacity. Such a node is worth emptying onto reserved capacity
+	// whatever its load, and worth replacing by a node on reserved capacity.
+	hourlyBilled bool
+	// aboveThreshold: the node is used more than utilizationThresholdPercent
+	// allows for a defrag source. It is a candidate all the same because it
+	// is hourlyBilled, and its workers may only move onto reserved capacity,
+	// see defragTargetDirectionGate.
+	aboveThreshold bool
+	// poolHasReservedNode: the pool has a running node on reserved capacity
+	// other than this one. Without one an aboveThreshold candidate has no
+	// possible target and is not simulated.
+	poolHasReservedNode bool
 }
 
 func (r *GPUPoolCompactionReconciler) collectDefragCandidates(ctx context.Context, pool *tfv1.GPUPool, stats *defragRunStats) ([]*defragCandidate, error) {
@@ -576,6 +603,10 @@ func (r *GPUPoolCompactionReconciler) collectDefragCandidates(ctx context.Contex
 	threshold := float64(cfg.UtilizationThresholdPercent)
 	capacityTypeAware := r.defragCapacityTypeAware()
 	out := make([]*defragCandidate, 0, len(allNodes.Items))
+	reservedNodes := 0
+	if capacityTypeAware {
+		reservedNodes = countRunningReservedNodes(allNodes.Items)
+	}
 
 	for i := range allNodes.Items {
 		gpuNode := &allNodes.Items[i]
@@ -623,9 +654,18 @@ func (r *GPUPoolCompactionReconciler) collectDefragCandidates(ctx context.Contex
 			continue
 		}
 		utilization := gpuUtilizationPercent(used, total)
-		if utilization > threshold {
+		reservedCapacity := capacityTypeAware && utils.IsReservedCapacityNode(k8sNode.Labels)
+		hourlyBilled := capacityTypeAware && utils.IsHourlyBilledNode(k8sNode.Labels)
+		aboveThreshold := utilization > threshold
+		if aboveThreshold && !hourlyBilled {
 			continue
 		}
+		// A node billed by the hour stays a candidate above the threshold. The
+		// threshold keeps defrag from shuffling the workers of a well-used
+		// node around for little gain; here the gain is the whole node, as
+		// its workers can run on reserved capacity that is paid for anyway.
+		// A node without a capacity type label is not known to be billed by
+		// the hour, so clusters that do not use the label see no change.
 
 		// Native (non-TF) GPU pods will keep this node occupied even after we
 		// drain all TF workers, so Strategy #1 cannot reclaim it. Skip it
@@ -667,12 +707,11 @@ func (r *GPUPoolCompactionReconciler) collectDefragCandidates(ctx context.Contex
 			continue
 		}
 		if missingPod != nil {
-			if stats != nil {
-				stats.MissingPDBNodes++
-			}
-			r.Recorder.Eventf(pool, nil, corev1.EventTypeWarning, defragEventSkipMissingPDB, defragEventSkipMissingPDB,
-				"node %s skipped from defrag: pod %s/%s has no PodDisruptionBudget covering it; please add a PDB to enable safe defrag",
-				k8sNodeName, missingPod.Namespace, missingPod.Name)
+			// Before nodes billed by the hour stayed candidates above the
+			// threshold, such a node was skipped without a word. Keep it that
+			// way in pools that have no reserved capacity to move to, which
+			// is most of them.
+			r.reportDefragMissingPDB(ctx, pool, k8sNodeName, missingPod, stats, aboveThreshold && reservedNodes == 0)
 			continue
 		}
 
@@ -683,12 +722,50 @@ func (r *GPUPoolCompactionReconciler) collectDefragCandidates(ctx context.Contex
 			usedPoolGPUs:     used,
 			utilizationScore: utilization,
 			workerPods:       pods,
-			reservedCapacity: capacityTypeAware && utils.IsReservedCapacityNode(k8sNode.Labels),
+			reservedCapacity: reservedCapacity,
+			hourlyBilled:     hourlyBilled,
+			aboveThreshold:   aboveThreshold,
 		})
+	}
+	for _, cand := range out {
+		// Candidates above the threshold are never on reserved capacity
+		// themselves, so every reserved node counted is another node.
+		cand.poolHasReservedNode = reservedNodes > 0
 	}
 
 	sortDefragCandidates(out)
 	return out, nil
+}
+
+func countRunningReservedNodes(gpuNodes []tfv1.GPUNode) int {
+	count := 0
+	for i := range gpuNodes {
+		gpuNode := &gpuNodes[i]
+		if gpuNode.DeletionTimestamp.IsZero() && gpuNode.Status.Phase == tfv1.TensorFusionGPUNodePhaseRunning &&
+			utils.IsReservedCapacityNode(gpuNode.Labels) {
+			count++
+		}
+	}
+	return count
+}
+
+// reportDefragMissingPDB records that a node is no defrag candidate because
+// one of its workers has no PodDisruptionBudget, as a warning event on the
+// pool, or only in the log when quiet is set.
+func (r *GPUPoolCompactionReconciler) reportDefragMissingPDB(
+	ctx context.Context, pool *tfv1.GPUPool, nodeName string, missingPod *corev1.Pod, stats *defragRunStats, quiet bool,
+) {
+	if quiet {
+		log.FromContext(ctx).V(4).Info("skip defrag candidate above the threshold: worker without PodDisruptionBudget",
+			"node", nodeName, "pod", missingPod.Namespace+"/"+missingPod.Name)
+		return
+	}
+	if stats != nil {
+		stats.MissingPDBNodes++
+	}
+	r.Recorder.Eventf(pool, nil, corev1.EventTypeWarning, defragEventSkipMissingPDB, defragEventSkipMissingPDB,
+		"node %s skipped from defrag: pod %s/%s has no PodDisruptionBudget covering it; please add a PDB to enable safe defrag",
+		nodeName, missingPod.Namespace, missingPod.Name)
 }
 
 // sortDefragCandidates orders the source nodes of a defrag step. Nodes billed
@@ -1106,6 +1183,13 @@ func (r *GPUPoolCompactionReconciler) evictSingleDefragPod(
 		return defragCandidateSkipped
 	}
 
+	if cand.aboveThreshold && !cand.poolHasReservedNode {
+		// Its workers may only move onto reserved capacity and the pool has
+		// none: no simulation, no event. The node may still be replaced.
+		r.noteReplacementCandidate(cand, stats)
+		return defragCandidateSkipped
+	}
+
 	simulate := r.simulateJointPlacement
 	if r.defragSimulate != nil {
 		simulate = r.defragSimulate
@@ -1120,6 +1204,13 @@ func (r *GPUPoolCompactionReconciler) evictSingleDefragPod(
 	if !canRelocate {
 		if stats != nil {
 			stats.UnmovableNodes++
+		}
+		r.noteReplacementCandidate(cand, stats)
+		if cand.aboveThreshold {
+			// A well-used node that finds no room on reserved capacity is the
+			// normal case, not something to report for every node and step.
+			l.V(4).Info("defrag: no room on reserved capacity for the workers of a node above the threshold")
+			return defragCandidateSkipped
 		}
 		if placementDiag != nil {
 			l.Info("defrag joint placement rejected candidate", "diagnostics", placementDiag.logFields())
@@ -1365,6 +1456,10 @@ type defragFitCandidate struct {
 // by the hour. The reserved node costs the same empty or full, so the move
 // would save nothing and keep the other node alive.
 //
+// Threshold gate: a source used above utilizationThresholdPercent is only a
+// candidate because it is billed by the hour (see collectDefragCandidates), so
+// its workers go onto reserved capacity or stay where they are.
+//
 // Monotonicity gate: workers may only flow toward at-least-as-loaded targets,
 // evaluated against the dynamic budget. A move from another capacity type
 // onto reserved capacity is exempt: the scheduler ranks the reserved node first
@@ -1373,6 +1468,9 @@ type defragFitCandidate struct {
 func defragTargetDirectionGate(source defragSource, target *nodeBudget) (category, reason string, ok bool) {
 	if source.reservedCapacity && !target.reservedCapacity {
 		return "capacity-type", "source runs on reserved capacity, target does not", false
+	}
+	if source.aboveThreshold && !target.reservedCapacity {
+		return "utilization-threshold", "source is used above the defrag threshold, only reserved capacity may take its workers", false
 	}
 	ontoReserved := target.reservedCapacity && !source.reservedCapacity
 	targetUtil := budgetUtilizationPercent(target)
@@ -1404,10 +1502,16 @@ type defragSource struct {
 	utilization float64
 	// reservedCapacity: the node runs on reserved capacity.
 	reservedCapacity bool
+	// aboveThreshold: the node is used above the defrag threshold.
+	aboveThreshold bool
 }
 
 func defragSourceOf(cand *defragCandidate) defragSource {
-	return defragSource{utilization: cand.utilizationScore, reservedCapacity: cand.reservedCapacity}
+	return defragSource{
+		utilization:      cand.utilizationScore,
+		reservedCapacity: cand.reservedCapacity,
+		aboveThreshold:   cand.aboveThreshold,
+	}
 }
 
 // defragEmptyTargetPolicy decides which empty nodes may receive workers of the
@@ -2400,7 +2504,7 @@ func (r *GPUPoolCompactionReconciler) evictWorkerPods(
 		stats.DeadlineExceeded = true
 		return false
 	}
-	if err := r.markNodeDefragSource(ctx, pool.Name, cand.nodeName); err != nil {
+	if err := r.markNodeDefragSource(ctx, pool.Name, cand.nodeName, cand.aboveThreshold); err != nil {
 		stats.EvictionFailures++
 		r.Recorder.Eventf(pool, nil, corev1.EventTypeWarning, defragEventPodEvictFailed, defragEventPodEvictFailed,
 			"failed to mark node %s as defrag source: %v (node eviction aborted)", cand.nodeName, err)
@@ -2538,11 +2642,22 @@ type markerSpec struct {
 	reasonAnno string
 }
 
+// defragSourceTargetAnnotation records on a defrag source node which targets
+// its drain was planned for, so that a drain resumed by a later reconcile
+// follows the same rule. The only value is defragSourceTargetReserved: the
+// node was picked above the utilization threshold and its workers move onto
+// reserved capacity only. Without the annotation the drain is an ordinary one.
+// constants.Domain is a variable, so this is too; it is never assigned.
+var defragSourceTargetAnnotation = constants.Domain + "/defrag-source-target"
+
+const defragSourceTargetReserved = "reserved"
+
 var (
 	sourceNodeMarker = markerSpec{
-		label:     constants.DefragSourceNodeLabel,
-		poolAnno:  constants.DefragSourceNodePoolAnnotation,
-		sinceAnno: constants.DefragSourceNodeSinceAnnotation,
+		label:      constants.DefragSourceNodeLabel,
+		poolAnno:   constants.DefragSourceNodePoolAnnotation,
+		sinceAnno:  constants.DefragSourceNodeSinceAnnotation,
+		reasonAnno: defragSourceTargetAnnotation,
 	}
 	evictSkipMarker = markerSpec{
 		label:      constants.DefragEvictSkipNodeLabel,
@@ -2631,8 +2746,12 @@ func (r *GPUPoolCompactionReconciler) clearNodeMarker(ctx context.Context, m mar
 	return err
 }
 
-func (r *GPUPoolCompactionReconciler) markNodeDefragSource(ctx context.Context, poolName, nodeName string) error {
-	return r.markNode(ctx, sourceNodeMarker, nodeName, poolName, "")
+func (r *GPUPoolCompactionReconciler) markNodeDefragSource(ctx context.Context, poolName, nodeName string, reservedOnly bool) error {
+	target := ""
+	if reservedOnly {
+		target = defragSourceTargetReserved
+	}
+	return r.markNode(ctx, sourceNodeMarker, nodeName, poolName, target)
 }
 
 func (r *GPUPoolCompactionReconciler) clearNodeDefragSourceMarker(ctx context.Context, nodeName string) error {
@@ -2841,7 +2960,15 @@ func (r *GPUPoolCompactionReconciler) continueActiveDefragSourceNode(ctx context
 		utilizationScore: gpuUtilizationPercent(used, total),
 		workerPods:       live,
 		reservedCapacity: r.defragCapacityTypeAware() && utils.IsReservedCapacityNode(node.Labels),
+		// A drain keeps the rule it was planned with: a node picked above the
+		// threshold goes on moving onto reserved capacity only, and an
+		// ordinary drain stays ordinary even if the node's load has changed
+		// since. A resumed drain never asks for a replacement node, its stats
+		// are discarded.
+		poolHasReservedNode: true,
+		hourlyBilled:        r.defragCapacityTypeAware() && utils.IsHourlyBilledNode(node.Labels),
 	}
+	cand.aboveThreshold = cand.hourlyBilled && node.Annotations[defragSourceTargetAnnotation] == defragSourceTargetReserved
 	return r.evictSingleDefragPod(ctx, pool, cand, r.Allocator.MaxWorkerPerNode(), &defragRunStats{}, logger) == defragCandidateEvicted
 }
 

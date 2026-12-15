@@ -61,13 +61,17 @@ type NodeExpander struct {
 	// failedLaunchNodePools: Karpenter NodePool name -> when a NodeClaim
 	// created for it last went away without becoming a node. Guarded by mu.
 	failedLaunchNodePools map[string]time.Time
-	preSchedulePods       map[string]*tfv1.AllocRequest
-	preScheduleTimers     map[string]*time.Timer
-	eventRecorder         events.EventRecorder
-	eventReader           client.Reader
-	activatePod           func(*corev1.Pod)
-	mu                    sync.RWMutex
-	ctx                   context.Context
+	// reservedReplacements: GPUPool name -> the last node requested on
+	// reserved capacity to replace a node billed by the hour, see
+	// RequestReservedReplacement. Guarded by mu.
+	reservedReplacements map[string]*reservedReplacementState
+	preSchedulePods      map[string]*tfv1.AllocRequest
+	preScheduleTimers    map[string]*time.Timer
+	eventRecorder        events.EventRecorder
+	eventReader          client.Reader
+	activatePod          func(*corev1.Pod)
+	mu                   sync.RWMutex
+	ctx                  context.Context
 }
 
 type inFlightNodeClaim struct {
@@ -1455,8 +1459,24 @@ func (e *NodeExpander) cloneGPUNodeClaim(ctx context.Context, pod *corev1.Pod, p
 // createKarpenterNodeClaimDirect creates a Karpenter NodeClaim directly with special label identifier
 // when running GPUPool in AutoSelect mode and Karpenter manage its Nodes, no GPUNodeClaim is created
 func (e *NodeExpander) createKarpenterNodeClaimDirect(ctx context.Context, pod *corev1.Pod, preparedNode *corev1.Node, nodeClaim *karpv1.NodeClaim) error {
+	return e.createKarpenterNodeClaim(ctx, pod, preparedNode, nodeClaim, nil)
+}
+
+// createKarpenterNodeClaim creates the NodeClaim of a new node from the
+// NodeClaim of a template node. With replacement nil the node is requested for
+// the pending pod. Otherwise it is requested on reserved capacity only, for
+// the workers of a node billed by the hour, see RequestReservedReplacement;
+// pod is then the first of those workers and only supplies the node
+// requirements, it is running and gets no events.
+func (e *NodeExpander) createKarpenterNodeClaim(
+	ctx context.Context,
+	pod *corev1.Pod,
+	preparedNode *corev1.Node,
+	nodeClaim *karpv1.NodeClaim,
+	replacement *ReservedReplacementRequest,
+) error {
 	spec := nodeClaim.DeepCopy().Spec
-	spec.Resources.Requests = nodeClaimRequestsForPod(pod)
+	spec.Resources.Requests = nodeClaimRequests(pod, replacement)
 	labels := make(map[string]string, 4)
 	for _, owner := range nodeClaim.OwnerReferences {
 		if owner.Kind != constants.KarpenterNodePoolKind {
@@ -1547,7 +1567,7 @@ func (e *NodeExpander) createKarpenterNodeClaimDirect(ctx context.Context, pod *
 		break
 	}
 	if !candidateFound {
-		e.eventRecorder.Eventf(pod, nil, corev1.EventTypeWarning, "NodeExpansionCandidatesExhausted", "Exhausted",
+		e.expansionEventf(pod, replacement, corev1.EventTypeWarning, "NodeExpansionCandidatesExhausted", "Exhausted",
 			"all Karpenter expansion requirement candidates have failed")
 		return fmt.Errorf("all Karpenter expansion requirement candidates have failed for pod %s/%s", pod.Namespace, pod.Name)
 	}
@@ -1592,6 +1612,9 @@ func (e *NodeExpander) createKarpenterNodeClaimDirect(ctx context.Context, pod *
 
 	// Set after the copy above so that markers of the source NodeClaim, if it
 	// is itself still protected, do not carry over.
+	if replacement != nil {
+		return e.createReservedReplacementNodeClaim(ctx, newNodeClaim, replacement)
+	}
 	protectExpansionNodeClaim(newNodeClaim, pod, time.Now())
 
 	// Create the NodeClaim

@@ -33,3 +33,17 @@ func TestNodeCapacityType(t *testing.T) {
 		})
 	}
 }
+
+func TestIsHourlyBilledNode(t *testing.T) {
+	for capacityType, want := range map[string]bool{
+		"on-demand": true, "spot": true, "On-Demand": true, "reserved": false, "": false, "other": false,
+	} {
+		labels := map[string]string{"karpenter.sh/capacity-type": capacityType}
+		if got := IsHourlyBilledNode(labels); got != want {
+			t.Errorf("IsHourlyBilledNode(%q) = %v, want %v", capacityType, got, want)
+		}
+	}
+	if IsHourlyBilledNode(nil) {
+		t.Errorf("a node without labels is not known to be billed by the hour")
+	}
+}

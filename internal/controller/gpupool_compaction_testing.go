@@ -29,3 +29,12 @@ func (r *GPUPoolCompactionReconciler) RunDefragStepForTesting(ctx context.Contex
 	r.defragParser = cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow)
 	return r.runDefragStep(ctx, pool.DeepCopy(), time.Now()).evictedNode
 }
+
+// SetReservedReplacementMinWindowForTesting changes how much of the defrag
+// window must be left for a replacement node to be requested, and returns a
+// function that restores it. A test context usually ends within minutes.
+func SetReservedReplacementMinWindowForTesting(window time.Duration) func() {
+	old := reservedReplacementMinWindow
+	reservedReplacementMinWindow = window
+	return func() { reservedReplacementMinWindow = old }
+}

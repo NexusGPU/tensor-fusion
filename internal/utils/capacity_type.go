@@ -28,6 +28,18 @@ func IsReservedCapacityNode(labels map[string]string) bool {
 	return NodeCapacityType(labels) == NodeCapacityTypeReserved
 }
 
+// IsHourlyBilledNode reports whether the node is known to be billed for the
+// time it exists: on-demand or spot. A node without the label is not: it may
+// be an on-premises machine, and nothing is saved by emptying it.
+func IsHourlyBilledNode(labels map[string]string) bool {
+	switch NodeCapacityType(labels) {
+	case NodeCapacityTypeOnDemand, NodeCapacityTypeSpot:
+		return true
+	default:
+		return false
+	}
+}
+
 // NodeReclaimRank orders nodes for reclamation: the lower the rank, the
 // earlier the node is given up. Nodes billed by the hour go first, spot nodes
 // next (they are cheaper to keep), and reserved nodes last, as releasing one

@@ -276,6 +276,9 @@ type NodeDefragConfig struct {
 	// (#GPUs occupied by >=1 TF worker) / (#total pool GPUs on node) * 100 <= Threshold.
 	// Purely empty nodes (usedGPUs==0) are NOT candidates; they are left to
 	// Strategy #1 since defrag has nothing to move off them.
+	// On-demand and spot nodes (karpenter.sh/capacity-type) are candidates above
+	// the threshold too while the scheduler prefers reserved capacity; their
+	// workers then only move onto nodes on reserved capacity.
 	// +kubebuilder:default=40
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=100

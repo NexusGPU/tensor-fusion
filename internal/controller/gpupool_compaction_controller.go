@@ -11,6 +11,7 @@ import (
 	tfv1 "github.com/NexusGPU/tensor-fusion/api/v1"
 	"github.com/NexusGPU/tensor-fusion/internal/gpuallocator"
 	"github.com/NexusGPU/tensor-fusion/internal/metrics"
+	"github.com/NexusGPU/tensor-fusion/internal/scheduler/expander"
 	"github.com/NexusGPU/tensor-fusion/internal/utils"
 	"github.com/NexusGPU/tensor-fusion/pkg/constants"
 	"github.com/robfig/cron/v3"
@@ -63,6 +64,15 @@ type GPUPoolCompactionReconciler struct {
 	// defragSimulate overrides simulateJointPlacement in unit tests so the
 	// full-cohort preflight can be exercised without a live scheduler.
 	defragSimulate func(ctx context.Context, pool *tfv1.GPUPool, cand *defragCandidate, maxWorkerPerNode int) (bool, *defragPlacementDiagnostics, error)
+
+	// Expander lets defrag ask for a node on reserved capacity to replace a
+	// node billed by the hour, see maybeRequestReservedReplacement. Nil means
+	// nodes are never replaced, only existing reserved capacity is used.
+	Expander *expander.NodeExpander
+
+	// requestReservedReplacement overrides Expander.RequestReservedReplacement
+	// in unit tests.
+	requestReservedReplacement reservedReplacementFunc
 }
 
 type compactionNodeMarker struct {
@@ -339,6 +349,10 @@ func (r *GPUPoolCompactionReconciler) checkNodeCompaction(ctx context.Context, p
 	toDeleteGPUNodes := []string{}
 	for _, gpuNode := range compactionOrder(allNodes.Items) {
 		if r.shouldSkipNodeForCompaction(*gpuNode, nodeToWorker) || !capacity.canCompactNode(gpuNode) {
+			continue
+		}
+		if r.nodeAwaitsExpansionWorkload(ctx, gpuNode.Name) {
+			log.V(4).Info("skip node the expander requested and still shields", "node", gpuNode.Name)
 			continue
 		}
 
