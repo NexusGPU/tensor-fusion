@@ -5,6 +5,25 @@ type GPUFitConfig struct {
 
 	VramWeight   float64 `json:"vramWeight"`
 	TflopsWeight float64 `json:"tflopsWeight"`
+
+	// PreferReservedCapacity makes nodes that run on reserved capacity
+	// (karpenter.sh/capacity-type=reserved) win over nodes billed by the hour
+	// whenever a Pod fits on both kinds. Reserved capacity is paid for whether
+	// it is used or not, so filling it first lets the other nodes drain and be
+	// reclaimed. The defrag strategy of the compaction controller follows the
+	// same switch: it moves workers from other nodes onto reserved ones and
+	// never the other way round.
+	// Default: true. Clusters without reserved nodes are not affected.
+	PreferReservedCapacity *bool `json:"preferReservedCapacity,omitempty"`
+}
+
+// GetPreferReservedCapacity returns the effective setting, see
+// PreferReservedCapacity. A nil config yields the default.
+func (c *GPUFitConfig) GetPreferReservedCapacity() bool {
+	if c == nil || c.PreferReservedCapacity == nil {
+		return true
+	}
+	return *c.PreferReservedCapacity
 }
 
 type GPUNetworkTopologyAwareConfig struct {

@@ -549,6 +549,10 @@ type defragCandidate struct {
 	usedPoolGPUs     int
 	utilizationScore float64 // 0..100 for stable sort
 	workerPods       []*corev1.Pod
+	// reservedCapacity: the node runs on reserved capacity
+	// (karpenter.sh/capacity-type=reserved). Only set while the scheduler
+	// prefers reserved capacity, see defragCapacityTypeAware.
+	reservedCapacity bool
 }
 
 func (r *GPUPoolCompactionReconciler) collectDefragCandidates(ctx context.Context, pool *tfv1.GPUPool, stats *defragRunStats) ([]*defragCandidate, error) {
@@ -570,6 +574,7 @@ func (r *GPUPoolCompactionReconciler) collectDefragCandidates(ctx context.Contex
 	nodeWorkerStore := r.Allocator.GetNodeWorkerStoreSnapshot()
 
 	threshold := float64(cfg.UtilizationThresholdPercent)
+	capacityTypeAware := r.defragCapacityTypeAware()
 	out := make([]*defragCandidate, 0, len(allNodes.Items))
 
 	for i := range allNodes.Items {
@@ -678,14 +683,33 @@ func (r *GPUPoolCompactionReconciler) collectDefragCandidates(ctx context.Contex
 			usedPoolGPUs:     used,
 			utilizationScore: utilization,
 			workerPods:       pods,
+			reservedCapacity: capacityTypeAware && utils.IsReservedCapacityNode(k8sNode.Labels),
 		})
 	}
 
-	// Drain the emptiest nodes first.
-	sort.SliceStable(out, func(i, j int) bool {
-		return out[i].utilizationScore < out[j].utilizationScore
-	})
+	sortDefragCandidates(out)
 	return out, nil
+}
+
+// sortDefragCandidates orders the source nodes of a defrag step. Nodes billed
+// by the hour come before nodes on reserved capacity: emptying one of them
+// stops a bill, emptying a reserved node only tidies up. Within each kind the
+// emptiest node is drained first.
+func sortDefragCandidates(candidates []*defragCandidate) {
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if candidates[i].reservedCapacity != candidates[j].reservedCapacity {
+			return !candidates[i].reservedCapacity
+		}
+		return candidates[i].utilizationScore < candidates[j].utilizationScore
+	})
+}
+
+// defragCapacityTypeAware reports whether defrag tells reserved capacity from
+// other nodes. It follows the scheduler's preferReservedCapacity setting,
+// because defrag only evicts: the scheduler places the replacement Pod, and a
+// move planned against its ranking would send the Pod straight back.
+func (r *GPUPoolCompactionReconciler) defragCapacityTypeAware() bool {
+	return r.Allocator != nil && r.Allocator.PreferReservedCapacity()
 }
 
 // sweepStaleDefragEvictedPodMarkers is best-effort: a stale pod must not block
@@ -1174,6 +1198,8 @@ type nodeBudget struct {
 	nodeInfo    fwk.NodeInfo
 	totalGPUs   int
 	usedGPUs    int
+	// reservedCapacity: the target runs on reserved capacity.
+	reservedCapacity bool
 }
 
 func (r *GPUPoolCompactionReconciler) simulateJointPlacement(
@@ -1198,13 +1224,20 @@ func (r *GPUPoolCompactionReconciler) simulateJointPlacement(
 		return false, nil, fmt.Errorf("refresh scheduler snapshot before defrag simulation: %w", err)
 	}
 
+	capacityTypeAware := r.defragCapacityTypeAware()
 	budget, accounting, exclusions := buildDefragNodeBudgets(
 		pool.Name,
 		cand.nodeName,
 		r.Allocator.GetNodeGpuStore(),
 		r.Allocator.GetNodeWorkerStoreSnapshot(),
 		schedFramework.SnapshotSharedLister().NodeInfos(),
+		r.defragEmptyTargetPolicy(cand, capacityTypeAware),
 	)
+	if !capacityTypeAware {
+		for _, nb := range budget {
+			nb.reservedCapacity = false
+		}
+	}
 	diag := newDefragPlacementDiagnostics(cand.nodeName, profileName, sortedBudgetNodes(budget))
 	diag.BudgetNodes = accounting
 	diag.ExcludedNodes = exclusions
@@ -1216,7 +1249,7 @@ func (r *GPUPoolCompactionReconciler) simulateJointPlacement(
 		if ctxDone(ctx) {
 			return false, diag, ctx.Err()
 		}
-		placed, err := r.placeSinglePod(ctx, fitAPI, srcPod, budget, maxWorkerPerNode, cand.utilizationScore, diag)
+		placed, err := r.placeSinglePod(ctx, fitAPI, srcPod, budget, maxWorkerPerNode, defragSourceOf(cand), diag)
 		if err != nil {
 			return false, diag, err
 		}
@@ -1229,7 +1262,7 @@ func (r *GPUPoolCompactionReconciler) simulateJointPlacement(
 
 // placeSinglePod intersects scheduler-feasible nodes with the local budget
 // and commits one virtual placement. (false, nil) is the "no fit" path that
-// callers should treat as unmovable. sourceUtilization (0..100) gates
+// callers should treat as unmovable. source.utilization (0..100) gates
 // targets to at-least-as-loaded ones; the gate reads the dynamic budget so
 // prior placements within the same step are visible.
 func (r *GPUPoolCompactionReconciler) placeSinglePod(
@@ -1238,7 +1271,7 @@ func (r *GPUPoolCompactionReconciler) placeSinglePod(
 	pod *corev1.Pod,
 	budget map[string]*nodeBudget,
 	maxWorkerPerNode int,
-	sourceUtilization float64,
+	source defragSource,
 	diag *defragPlacementDiagnostics,
 ) (bool, error) {
 	podCopy := cloneAsUnscheduledWorker(pod)
@@ -1285,9 +1318,10 @@ func (r *GPUPoolCompactionReconciler) placeSinglePod(
 
 	var best *defragFitCandidate
 	var bestScore int
+	bestReserved := false
 
 	for _, info := range feasible {
-		cand := r.evalDefragTarget(ctx, fwkInstance, info, budget, req, podCopy, podInfo, maxWorkerPerNode, sourceUtilization, diag)
+		cand := r.evalDefragTarget(ctx, fwkInstance, info, budget, req, podCopy, podInfo, maxWorkerPerNode, source, diag)
 		if cand == nil {
 			continue
 		}
@@ -1299,9 +1333,10 @@ func (r *GPUPoolCompactionReconciler) placeSinglePod(
 				score += defragCompactScorer.Score(orig, false)
 			}
 		}
-		if best == nil || score > bestScore {
+		if betterDefragTarget(nb.reservedCapacity, score, best != nil, bestReserved, bestScore) {
 			best = cand
 			bestScore = score
+			bestReserved = nb.reservedCapacity
 		}
 	}
 
@@ -1322,6 +1357,78 @@ type defragFitCandidate struct {
 	nodeInfo fwk.NodeInfo
 }
 
+// defragTargetDirectionGate decides whether workers may flow from the source
+// node to the target, from what kind of capacity the two run on and how loaded
+// they are. When they may not, it returns the diagnostics category and reason.
+//
+// Capacity type gate: workers never leave reserved capacity for a node billed
+// by the hour. The reserved node costs the same empty or full, so the move
+// would save nothing and keep the other node alive.
+//
+// Monotonicity gate: workers may only flow toward at-least-as-loaded targets,
+// evaluated against the dynamic budget. A move from another capacity type
+// onto reserved capacity is exempt: the scheduler ranks the reserved node first
+// whatever its load, and the two gates together still leave no cycle, as
+// nothing flows back.
+func defragTargetDirectionGate(source defragSource, target *nodeBudget) (category, reason string, ok bool) {
+	if source.reservedCapacity && !target.reservedCapacity {
+		return "capacity-type", "source runs on reserved capacity, target does not", false
+	}
+	ontoReserved := target.reservedCapacity && !source.reservedCapacity
+	targetUtil := budgetUtilizationPercent(target)
+	if !ontoReserved && targetUtil < source.utilization {
+		return "monotonicity", fmt.Sprintf("targetUtil=%.2f sourceUtil=%.2f", targetUtil, source.utilization), false
+	}
+	return "", "", true
+}
+
+// betterDefragTarget reports whether a fitting target beats the best one found
+// so far. A target on reserved capacity wins over any other, as it does in the
+// scheduler that will place the replacement Pod; within the same kind the
+// higher compact score wins.
+func betterDefragTarget(reserved bool, score int, hasBest, bestReserved bool, bestScore int) bool {
+	if !hasBest {
+		return true
+	}
+	if reserved != bestReserved {
+		return reserved
+	}
+	return score > bestScore
+}
+
+// defragSource is what target selection needs to know about the node being
+// drained.
+type defragSource struct {
+	// utilization is the share of the node's pool GPUs that host a TF worker,
+	// 0..100.
+	utilization float64
+	// reservedCapacity: the node runs on reserved capacity.
+	reservedCapacity bool
+}
+
+func defragSourceOf(cand *defragCandidate) defragSource {
+	return defragSource{utilization: cand.utilizationScore, reservedCapacity: cand.reservedCapacity}
+}
+
+// defragEmptyTargetPolicy decides which empty nodes may receive workers of the
+// candidate. An empty node is normally no target, because moving onto it only
+// swaps which machine is occupied. The swap pays off when it takes workers
+// off a node billed by the hour and puts them on reserved capacity that is
+// paid for anyway, so that is allowed, unless compaction has already picked
+// the reserved node for removal.
+func (r *GPUPoolCompactionReconciler) defragEmptyTargetPolicy(cand *defragCandidate, capacityTypeAware bool) func(*corev1.Node) bool {
+	if !capacityTypeAware || cand.reservedCapacity {
+		return nil
+	}
+	return func(node *corev1.Node) bool {
+		if !utils.IsReservedCapacityNode(node.Labels) {
+			return false
+		}
+		_, markedForDeletion := r.markDeletionNodes[node.Name]
+		return !markedForDeletion
+	}
+}
+
 // evalDefragTarget evaluates one scheduler-feasible node as a relocation target
 // for podCopy against the simulated budget, returning the fit (with its selected
 // GPUs) or nil when the node is rejected. Rejections are recorded on diag (which
@@ -1335,7 +1442,7 @@ func (r *GPUPoolCompactionReconciler) evalDefragTarget(
 	podCopy *corev1.Pod,
 	podInfo fwk.PodInfo,
 	maxWorkerPerNode int,
-	sourceUtilization float64,
+	source defragSource,
 	diag *defragPlacementDiagnostics,
 ) *defragFitCandidate {
 	node := info.Node()
@@ -1356,13 +1463,9 @@ func (r *GPUPoolCompactionReconciler) evalDefragTarget(
 		diag.reject(tgt, "max-worker-per-node", fmt.Sprintf("workerCount=%d max=%d", nb.workerCount, maxWorkerPerNode))
 		return nil
 	}
-	// Monotonicity gate: workers may only flow toward at-least-as-
-	// loaded targets, evaluated against the dynamic budget.
-	targetUtil := budgetUtilizationPercent(nb)
-	if targetUtil < sourceUtilization {
-		log.FromContext(ctx).V(5).Info("defrag reject lower-utilization target",
-			"target", tgt, "targetUtil", targetUtil, "sourceUtil", sourceUtilization)
-		diag.reject(tgt, "monotonicity", fmt.Sprintf("targetUtil=%.2f sourceUtil=%.2f", targetUtil, sourceUtilization))
+	if category, reason, ok := defragTargetDirectionGate(source, nb); !ok {
+		log.FromContext(ctx).V(5).Info("defrag reject target", "target", tgt, "category", category, "reason", reason)
+		diag.reject(tgt, category, reason)
 		return nil
 	}
 	targetPod, targetPodInfo := prepareDefragPodForTarget(podCopy, podInfo, nb.nodeInfo)
@@ -1981,6 +2084,7 @@ func buildDefragNodeBudgets(
 	nodeGpuStore map[string]map[string]*tfv1.GPU,
 	nodeWorkerStore map[string]map[types.NamespacedName]struct{},
 	nodeInfoLister fwk.NodeInfoLister,
+	allowEmptyTarget func(*corev1.Node) bool,
 ) (map[string]*nodeBudget, []defragBudgetNodeAccounting, []defragNodeExclusion) {
 	budget := make(map[string]*nodeBudget, len(nodeGpuStore))
 	var accounting []defragBudgetNodeAccounting
@@ -2003,7 +2107,8 @@ func buildDefragNodeBudgets(
 			exclude(nodeName, "not in scheduler snapshot")
 			continue
 		}
-		if node := nodeInfo.Node(); node == nil {
+		node := nodeInfo.Node()
+		if node == nil {
 			exclude(nodeName, "nil node in scheduler snapshot")
 			continue
 		} else if node.Labels[constants.NodeDeletionMark] == constants.TrueStringValue {
@@ -2039,7 +2144,8 @@ func buildDefragNodeBudgets(
 		// Skip fully empty target nodes: relocating onto one swaps which
 		// machine is occupied without reducing total occupancy. Strategy
 		// #1 owns reclaiming empty nodes, defrag stays out of its way.
-		if used == 0 {
+		// allowEmptyTarget names the exception, see defragEmptyTargetPolicy.
+		if used == 0 && (allowEmptyTarget == nil || !allowEmptyTarget(node)) {
 			exclude(nodeName, fmt.Sprintf("empty node (t=%d,u=0,f=%d,d=%d)", total, total, dirty))
 			continue
 		}
@@ -2056,6 +2162,8 @@ func buildDefragNodeBudgets(
 			nodeInfo:    nodeInfo.Snapshot(),
 			totalGPUs:   total,
 			usedGPUs:    used,
+
+			reservedCapacity: utils.IsReservedCapacityNode(node.Labels),
 		}
 	}
 	return budget, accounting, exclusions
@@ -2732,6 +2840,7 @@ func (r *GPUPoolCompactionReconciler) continueActiveDefragSourceNode(ctx context
 		usedPoolGPUs:     used,
 		utilizationScore: gpuUtilizationPercent(used, total),
 		workerPods:       live,
+		reservedCapacity: r.defragCapacityTypeAware() && utils.IsReservedCapacityNode(node.Labels),
 	}
 	return r.evictSingleDefragPod(ctx, pool, cand, r.Allocator.MaxWorkerPerNode(), &defragRunStats{}, logger) == defragCandidateEvicted
 }

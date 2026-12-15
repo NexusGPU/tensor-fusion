@@ -1179,6 +1179,7 @@ func TestBuildDefragNodeBudgets_SkipsDeletionMarkedNodes(t *testing.T) {
 				),
 			},
 		},
+		nil,
 	)
 	if _, ok := budgets["node-delete"]; ok {
 		t.Fatalf("expected deletion-marked node to be excluded, got budgets=%v", budgets)
@@ -1219,6 +1220,7 @@ func TestBuildDefragNodeBudgets_SkipsMissingSchedulerNodeInfo(t *testing.T) {
 				),
 			},
 		},
+		nil,
 	)
 	if _, ok := budgets["node-stale"]; ok {
 		t.Fatalf("stale node should be excluded, got budgets=%v", budgets)
@@ -2725,7 +2727,7 @@ func TestBuildDefragNodeBudgets_DropsEmptyTarget(t *testing.T) {
 		empty:  newFrameworkNodeInfo(empty, nil, nil),
 	}}
 
-	budgets, _, _ := buildDefragNodeBudgets(pool, source, nodeGpuStore, nil, lister)
+	budgets, _, _ := buildDefragNodeBudgets(pool, source, nodeGpuStore, nil, lister, nil)
 
 	if _, ok := budgets[source]; ok {
 		t.Fatalf("source node must not appear in budgets, got %v", budgets)
@@ -2769,7 +2771,7 @@ func TestBuildDefragNodeBudgets_ReportsDirtyFreeAndExclusions(t *testing.T) {
 		empty:  newFrameworkNodeInfo(empty, nil, nil),
 	}}
 
-	_, accounting, exclusions := buildDefragNodeBudgets(pool, source, nodeGpuStore, nil, lister)
+	_, accounting, exclusions := buildDefragNodeBudgets(pool, source, nodeGpuStore, nil, lister, nil)
 
 	var buddyAcct *defragBudgetNodeAccounting
 	for i := range accounting {
@@ -2867,7 +2869,7 @@ func TestBuildDefragNodeBudgets_SkipsExcludedNodeLabels(t *testing.T) {
 			constants.DefragSourceNodeLabel: constants.TrueStringValue,
 		}, nil),
 	}}
-	budgets, _, _ := buildDefragNodeBudgets(pool, source, nodeGpuStore, nil, lister)
+	budgets, _, _ := buildDefragNodeBudgets(pool, source, nodeGpuStore, nil, lister, nil)
 	if _, ok := budgets[marked]; ok {
 		t.Fatalf("DefragSourceNodeLabel must keep node out of budgets, got %v", budgets)
 	}

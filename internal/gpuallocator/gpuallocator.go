@@ -339,6 +339,10 @@ type GpuAllocator struct {
 
 	maxWorkerPerNode int
 
+	// ignoreReservedCapacity is the inverse of the scheduler plugin's
+	// preferReservedCapacity, so that the zero value is the default.
+	ignoreReservedCapacity atomic.Bool
+
 	initGPUStoreOnce    sync.Once
 	reconcileWorkerOnce sync.Once
 	initializedCh       chan struct{}
@@ -659,6 +663,20 @@ func (s *GpuAllocator) MaxWorkerPerNode() int {
 // AllocRequest encapsulates all parameters needed for GPU allocation
 func (s *GpuAllocator) SetMaxWorkerPerNode(maxWorkerPerNode int) {
 	s.maxWorkerPerNode = maxWorkerPerNode
+}
+
+// PreferReservedCapacity reports whether the scheduler ranks nodes on reserved
+// capacity above the others (the plugin's preferReservedCapacity, on unless
+// configured otherwise). Defrag reads it so that it only plans moves the
+// scheduler will carry out.
+func (s *GpuAllocator) PreferReservedCapacity() bool {
+	return !s.ignoreReservedCapacity.Load()
+}
+
+// SetPreferReservedCapacity is called by the scheduler plugin with its
+// configuration.
+func (s *GpuAllocator) SetPreferReservedCapacity(prefer bool) {
+	s.ignoreReservedCapacity.Store(!prefer)
 }
 
 var ScalingQuotaExceededError = goerrors.New("scaling quota exceeded")

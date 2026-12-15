@@ -686,8 +686,10 @@ var _ = Describe("GPUFit Plugin", func() {
 	})
 
 	Describe("Plugin extensions", func() {
-		It("should return nil for ScoreExtensions", func() {
-			Expect(plugin.ScoreExtensions()).To(BeNil())
+		It("should normalize scores through ScoreExtensions", func() {
+			// NormalizeScore ranks reserved capacity first, see
+			// reserved_capacity_score_test.go.
+			Expect(plugin.ScoreExtensions()).To(BeIdenticalTo(plugin))
 		})
 
 		It("should return non-nil for PreFilterExtensions", func() {

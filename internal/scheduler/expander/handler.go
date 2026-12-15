@@ -42,6 +42,14 @@ const (
 	insufficientCapacityReason = "InsufficientCapacityError"
 )
 
+// nodePoolLaunchBackoff is how long a Karpenter NodePool is tried after the
+// others once a NodeClaim created for it went away without becoming a node.
+// Without it, a NodePool that only allows reserved capacity would be picked
+// again for every expansion while its reservations are full, and the Pod would
+// never reach the NodePool that can still launch. A variable so tests can
+// shorten it.
+var nodePoolLaunchBackoff = 10 * time.Minute
+
 type NodeExpander struct {
 	client                    client.Client
 	scheduler                 *scheduler.Scheduler
@@ -50,13 +58,16 @@ type NodeExpander struct {
 	inFlightNodes             map[string][]*tfv1.GPU
 	inFlightNodeClaims        sync.Map
 	failedExpansionCandidates map[string]map[string]struct{}
-	preSchedulePods           map[string]*tfv1.AllocRequest
-	preScheduleTimers         map[string]*time.Timer
-	eventRecorder             events.EventRecorder
-	eventReader               client.Reader
-	activatePod               func(*corev1.Pod)
-	mu                        sync.RWMutex
-	ctx                       context.Context
+	// failedLaunchNodePools: Karpenter NodePool name -> when a NodeClaim
+	// created for it last went away without becoming a node. Guarded by mu.
+	failedLaunchNodePools map[string]time.Time
+	preSchedulePods       map[string]*tfv1.AllocRequest
+	preScheduleTimers     map[string]*time.Timer
+	eventRecorder         events.EventRecorder
+	eventReader           client.Reader
+	activatePod           func(*corev1.Pod)
+	mu                    sync.RWMutex
+	ctx                   context.Context
 }
 
 type inFlightNodeClaim struct {
@@ -64,6 +75,8 @@ type inFlightNodeClaim struct {
 	podUID       types.UID
 	nodeClaimUID types.UID
 	candidate    string
+	// nodePool is the Karpenter NodePool the NodeClaim was created for.
+	nodePool string
 }
 
 func NewNodeExpander(
@@ -81,6 +94,7 @@ func NewNodeExpander(
 		logger:                    log.FromContext(ctx).WithValues("component", "NodeExpander"),
 		inFlightNodes:             make(map[string][]*tfv1.GPU, 10),
 		failedExpansionCandidates: make(map[string]map[string]struct{}),
+		failedLaunchNodePools:     make(map[string]time.Time),
 		preSchedulePods:           make(map[string]*tfv1.AllocRequest, 20),
 		preScheduleTimers:         make(map[string]*time.Timer, 20),
 		inFlightNodeClaims:        sync.Map{},
@@ -125,21 +139,7 @@ func NewNodeExpander(
 				return
 			case <-ticker.C:
 			}
-			expander.inFlightNodeClaims.Range(func(key, value any) bool {
-				karpenterNodeClaim := &karpv1.NodeClaim{}
-				name := key.(string)
-				if err := expander.client.Get(expander.ctx, client.ObjectKey{Name: name}, karpenterNodeClaim); err != nil {
-					if errors.IsNotFound(err) {
-						expander.handleTerminatedInFlightNodeClaim(name, value, expander.hasInsufficientCapacityEvent(name, value))
-						expander.logger.Info("karpenter node claim not found, remove from inFlightNodeClaims and inFlightNodes", "nodeClaimName", name)
-						return true
-					}
-					expander.logger.Error(err, "failed to get karpenter node claim", "nodeClaimName", name)
-					return true
-				}
-				expander.cleanupInFlightNodeClaim(karpenterNodeClaim)
-				return true
-			})
+			expander.checkInFlightNodeClaims()
 			// Also covers what the bind handler cannot: deadlines, pods that
 			// went away, and nodes requested before this process started.
 			expander.releaseExpansionProtection(expander.ctx, "")
@@ -147,6 +147,32 @@ func NewNodeExpander(
 	}()
 
 	return expander
+}
+
+// checkInFlightNodeClaims settles the NodeClaims the expander is waiting for:
+// one that has a node, or is gone, no longer counts as in flight.
+func (e *NodeExpander) checkInFlightNodeClaims() {
+	e.inFlightNodeClaims.Range(func(key, value any) bool {
+		karpenterNodeClaim := &karpv1.NodeClaim{}
+		name := key.(string)
+		if err := e.client.Get(e.ctx, client.ObjectKey{Name: name}, karpenterNodeClaim); err != nil {
+			if errors.IsNotFound(err) {
+				e.handleTerminatedInFlightNodeClaim(name, value, e.hasInsufficientCapacityEvent(name, value))
+				e.logger.Info("karpenter node claim not found, remove from inFlightNodeClaims and inFlightNodes", "nodeClaimName", name)
+				return true
+			}
+			e.logger.Error(err, "failed to get karpenter node claim", "nodeClaimName", name)
+			return true
+		}
+		e.cleanupInFlightNodeClaim(karpenterNodeClaim)
+		return true
+	})
+}
+
+// CheckInFlightNodeClaimsForTesting runs the periodic check of in-flight
+// NodeClaims at once, for tests that do not wait for its ticker.
+func (e *NodeExpander) CheckInFlightNodeClaimsForTesting() {
+	e.checkInFlightNodeClaims()
 }
 
 func (e *NodeExpander) cleanupInFlightNodeClaim(nodeClaim *karpv1.NodeClaim) {
@@ -186,6 +212,10 @@ func (e *NodeExpander) handleTerminatedInFlightNodeClaim(name string, value any,
 	if !ok {
 		return
 	}
+	// Whatever the reason, the NodePool did not deliver a node. This does not
+	// depend on finding Karpenter's InsufficientCapacityError event: an event
+	// that is missed must not pin the next attempts to the same NodePool.
+	e.markNodePoolLaunchFailed(claim.nodePool)
 	_ = e.removePreSchedulePod(claim.podKey.Namespace, claim.podKey.Name, claim.podUID, true)
 
 	pod := &corev1.Pod{}
@@ -410,7 +440,7 @@ func (e *NodeExpander) ProcessExpansion(ctx context.Context, pod *corev1.Pod) er
 
 	// Step 4: Caused by insufficient GPU resources, try find node until it satisfies the pod
 	preScheduled := false
-	for _, gpuNode := range gpuNodesPassedOtherFilters {
+	for _, gpuNode := range e.orderExpansionTemplates(gpuNodesPassedOtherFilters) {
 		// when node is not owned by any known provisioner, skip check, until find a node can be expanded
 		if len(gpuNode.OwnerReferences) == 0 {
 			continue
@@ -437,6 +467,113 @@ func (e *NodeExpander) ProcessExpansion(ctx context.Context, pod *corev1.Pod) er
 		return fmt.Errorf("failed to satisfy the pending pod, no potential GPU nodes can fit")
 	}
 	return nil
+}
+
+// orderExpansionTemplates returns the nodes in the order they are tried as the
+// template of a new node. The template decides which provisioner, and with
+// Karpenter which NodePool, the new node is requested from; within a NodePool
+// Karpenter itself picks reserved capacity first, see
+// createKarpenterNodeClaimDirect.
+//
+// Nodes on reserved capacity come first, so that a NodePool with reserved
+// capacity is asked before one that is billed by the hour. Nodes of a NodePool
+// whose last NodeClaim did not become a node come last, which is what moves
+// the Pod on to the next NodePool when the reservations are full: a preferred
+// NodePool that cannot launch must not keep the Pod from the others. Among
+// NodePools that all failed, the one whose failure is oldest is tried first, so
+// the attempts rotate. The input is shuffled; nodes that rank the same keep
+// that order.
+func (e *NodeExpander) orderExpansionTemplates(nodes []*corev1.Node) []*corev1.Node {
+	preferReserved := e.allocator == nil || e.allocator.PreferReservedCapacity()
+	now := time.Now()
+
+	e.mu.Lock()
+	for nodePool, failedAt := range e.failedLaunchNodePools {
+		if now.Sub(failedAt) >= nodePoolLaunchBackoff {
+			delete(e.failedLaunchNodePools, nodePool)
+		}
+	}
+	failed := make(map[string]time.Time, len(e.failedLaunchNodePools))
+	for nodePool, failedAt := range e.failedLaunchNodePools {
+		failed[nodePool] = failedAt
+	}
+	e.mu.Unlock()
+
+	failedAt := func(node *corev1.Node) (time.Time, bool) {
+		at, ok := failed[node.Labels[karpv1.NodePoolLabelKey]]
+		return at, ok
+	}
+	rank := func(node *corev1.Node) int {
+		if _, ok := failedAt(node); ok {
+			return 2
+		}
+		if preferReserved && utils.IsReservedCapacityNode(node.Labels) {
+			return 0
+		}
+		return 1
+	}
+	ordered := append([]*corev1.Node(nil), nodes...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		ri, rj := rank(ordered[i]), rank(ordered[j])
+		if ri != rj {
+			return ri < rj
+		}
+		if ri == 2 {
+			ati, _ := failedAt(ordered[i])
+			atj, _ := failedAt(ordered[j])
+			return ati.Before(atj)
+		}
+		return false
+	})
+	return ordered
+}
+
+func (e *NodeExpander) markNodePoolLaunchFailed(nodePool string) {
+	if nodePool == "" {
+		return
+	}
+	e.mu.Lock()
+	if e.failedLaunchNodePools == nil {
+		e.failedLaunchNodePools = make(map[string]time.Time)
+	}
+	e.failedLaunchNodePools[nodePool] = time.Now()
+	e.mu.Unlock()
+}
+
+// isResolvedReservationRequirement reports whether a requirement of a
+// Karpenter NodeClaim names the capacity reservation Karpenter resolved for
+// that one node, and not a choice of the NodePool or of a Pod.
+//
+// When Karpenter schedules a NodeClaim into reserved capacity it narrows the
+// claim to karpenter.sh/capacity-type In [reserved] and to the IDs of the
+// reservations it counted on (for AWS karpenter.k8s.aws/capacity-reservation-id,
+// next to capacity-reservation-type). A new NodeClaim that copied them could
+// only be launched into those very reservations: with a NodePool that also
+// allows on-demand it falls back to on-demand as soon as they are full, even
+// though another reservation of the NodePool has room.
+//
+// isReservedCapacityNarrowing is the first of the two, isResolvedReservationRequirement
+// covers both.
+func isReservedCapacityNarrowing(requirement karpv1.NodeSelectorRequirementWithMinValues) bool {
+	return requirement.Key == karpv1.CapacityTypeLabelKey &&
+		requirement.Operator == corev1.NodeSelectorOpIn &&
+		len(requirement.Values) == 1 && requirement.Values[0] == karpv1.CapacityTypeReserved
+}
+
+func isResolvedReservationRequirement(requirement karpv1.NodeSelectorRequirementWithMinValues) bool {
+	if requirement.Key == karpv1.CapacityTypeLabelKey {
+		return isReservedCapacityNarrowing(requirement)
+	}
+	return isCapacityReservationKey(requirement.Key)
+}
+
+// isCapacityReservationKey reports whether a label key describes the capacity
+// reservation of a node, such as karpenter.k8s.aws/capacity-reservation-id.
+func isCapacityReservationKey(key string) bool {
+	if _, name, found := strings.Cut(key, "/"); found {
+		return strings.HasPrefix(name, "capacity-reservation-")
+	}
+	return false
 }
 
 func expansionPodKey(namespace, name string, uid types.UID) string {
@@ -1346,20 +1483,45 @@ func (e *NodeExpander) createKarpenterNodeClaimDirect(ctx context.Context, pod *
 			// append a stale requirement for the same key from the source claim.
 			poolKeys[key] = struct{}{}
 		}
+		reservedNarrowingDropped := false
 		for _, requirement := range spec.Requirements {
 			if _, exists := poolKeys[requirement.Key]; exists {
 				continue
 			}
+			if isReservedCapacityNarrowing(requirement) {
+				reservedNarrowingDropped = true
+			}
 			// A source NodeClaim contains the concrete instance type, zone, and
-			// region selected for that node. The replacement must use the
+			// region selected for that node, and the capacity reservation if
+			// it was launched into one. The replacement must use the
 			// NodePool's alternatives so Karpenter can select another available
-			// offering.
+			// offering, which is reserved capacity first whenever the NodePool
+			// allows it and some is left.
 			if requirement.Key == corev1.LabelInstanceTypeStable ||
 				requirement.Key == corev1.LabelTopologyZone ||
-				requirement.Key == corev1.LabelTopologyRegion {
+				requirement.Key == corev1.LabelTopologyRegion ||
+				isResolvedReservationRequirement(requirement) {
 				continue
 			}
 			poolRequirements = append(poolRequirements, requirement)
+		}
+		if reservedNarrowingDropped {
+			// The NodePool says nothing about the capacity type and the
+			// template node runs on reserved capacity. Ask for reserved or
+			// on-demand: Karpenter launches into a reservation as long as one
+			// has room and falls back to on-demand by itself, where a claim
+			// for reserved alone would fail once the reservations are full.
+			// Spot is left out, a node that can be reclaimed at any time is
+			// not what the copy of a reserved node should turn into. The
+			// requirement never widens what a NodePool declares, as Karpenter
+			// replaces a node whose capacity type its NodePool does not allow.
+			poolRequirements = append(poolRequirements, karpv1.NodeSelectorRequirementWithMinValues{
+				NodeSelectorRequirement: corev1.NodeSelectorRequirement{
+					Key:      karpv1.CapacityTypeLabelKey,
+					Operator: corev1.NodeSelectorOpIn,
+					Values:   []string{karpv1.CapacityTypeReserved, karpv1.CapacityTypeOnDemand},
+				},
+			})
 		}
 		spec.Requirements = poolRequirements
 		break
@@ -1390,6 +1552,12 @@ func (e *NodeExpander) createKarpenterNodeClaimDirect(ctx context.Context, pod *
 		return fmt.Errorf("all Karpenter expansion requirement candidates have failed for pod %s/%s", pod.Namespace, pod.Name)
 	}
 	for key, value := range customLabelsFromRequirements(spec.Requirements) {
+		// A NodePool may list several capacity reservations. Which one the
+		// node lands in is the provider's choice at launch; a label would pin
+		// the NodeClaim to the first of them.
+		if isCapacityReservationKey(key) {
+			continue
+		}
 		if _, exists := labels[key]; !exists {
 			labels[key] = value
 		}
@@ -1438,6 +1606,7 @@ func (e *NodeExpander) createKarpenterNodeClaimDirect(ctx context.Context, pod *
 		podUID:       pod.UID,
 		nodeClaimUID: newNodeClaim.UID,
 		candidate:    selectedCandidate.candidate,
+		nodePool:     labels[karpv1.NodePoolLabelKey],
 	})
 	e.eventRecorder.Eventf(pod, nil, corev1.EventTypeNormal, "NodeExpansionCompleted", "Created",
 		"created new NodeClaim for node expansion: %s", newNodeClaim.Name)
@@ -1636,4 +1805,12 @@ func isNotAutoAddedKarpenterKeys(k string) bool {
 
 func shouldSkipAnnotationCopy(k, v string) bool {
 	return k == "karpenter.sh/do-not-disrupt" && strings.EqualFold(v, "true")
+}
+
+// ProcessRejectedPodForTesting does for a Pod the scheduler rejected what
+// UnscheduledPodHandler does, without its buffer delay: a round of expansion
+// candidates that is exhausted starts over, then the expansion runs.
+func (e *NodeExpander) ProcessRejectedPodForTesting(ctx context.Context, pod *corev1.Pod) error {
+	e.resetExpansionCandidatesForNewRound(pod)
+	return e.ProcessExpansion(ctx, pod)
 }
