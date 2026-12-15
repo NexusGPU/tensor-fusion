@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -10,6 +11,7 @@ import (
 	tfv1 "github.com/NexusGPU/tensor-fusion/api/v1"
 	"github.com/NexusGPU/tensor-fusion/internal/gpuallocator"
 	"github.com/NexusGPU/tensor-fusion/internal/metrics"
+	"github.com/NexusGPU/tensor-fusion/internal/utils"
 	"github.com/NexusGPU/tensor-fusion/pkg/constants"
 	"github.com/robfig/cron/v3"
 	corev1 "k8s.io/api/core/v1"
@@ -335,22 +337,40 @@ func (r *GPUPoolCompactionReconciler) checkNodeCompaction(ctx context.Context, p
 	capacity := r.buildCompactionPoolCapacity(ctx, pool, gpuStore)
 
 	toDeleteGPUNodes := []string{}
-	for _, gpuNode := range allNodes.Items {
-		if r.shouldSkipNodeForCompaction(gpuNode, nodeToWorker) || !capacity.canCompactNode(&gpuNode) {
+	for _, gpuNode := range compactionOrder(allNodes.Items) {
+		if r.shouldSkipNodeForCompaction(*gpuNode, nodeToWorker) || !capacity.canCompactNode(gpuNode) {
 			continue
 		}
 
 		if pool.Spec.NodeManagerConfig.ProvisioningMode != tfv1.ProvisioningModeAutoSelect {
-			r.recordProvisionCompaction(ctx, pool, &gpuNode, &capacity, &toDeleteGPUNodes)
+			r.recordProvisionCompaction(ctx, pool, gpuNode, &capacity, &toDeleteGPUNodes)
 			continue
 		}
 
-		if err := r.recordAutoSelectCompaction(ctx, pool.Name, &gpuNode, &capacity); err != nil {
+		if err := r.recordAutoSelectCompaction(ctx, pool.Name, gpuNode, &capacity); err != nil {
 			log.Error(err, "patch idle node failed", "node", gpuNode.Name)
 		}
 	}
 
 	return r.persistPendingDeletionNodes(ctx, pool, toDeleteGPUNodes)
+}
+
+// compactionOrder returns the nodes in the order compaction should consider
+// them. The warm-up and minimum capacity of the pool usually let only some of
+// the empty nodes go, so the order decides which ones stay: nodes billed by the
+// hour are given up first and nodes on reserved capacity, which cost the same
+// whether they exist or not, are kept as the spare capacity. The capacity type
+// is the karpenter.sh/capacity-type label the GPUNode mirrors from its Node;
+// nodes of the same kind keep the order they were listed in.
+func compactionOrder(gpuNodes []tfv1.GPUNode) []*tfv1.GPUNode {
+	ordered := make([]*tfv1.GPUNode, 0, len(gpuNodes))
+	for i := range gpuNodes {
+		ordered = append(ordered, &gpuNodes[i])
+	}
+	sort.SliceStable(ordered, func(i, j int) bool {
+		return utils.NodeReclaimRank(ordered[i].Labels) < utils.NodeReclaimRank(ordered[j].Labels)
+	})
+	return ordered
 }
 
 // clearDeletionMarkOnBusyNodes withdraws the auto-select should-delete mark

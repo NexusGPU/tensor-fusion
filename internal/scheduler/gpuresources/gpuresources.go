@@ -112,6 +112,10 @@ type GPUSchedulingStateData struct {
 	// ScoringStrategy
 	ScoringStrategy gpuallocator.Strategy
 
+	// Score stage: node name -> nodeScoreTraits, read by NormalizeScore.
+	// Score runs for many nodes in parallel.
+	nodeScoreTraits sync.Map
+
 	// Gang scheduling info for Permit stage
 	GangWaitingInfo *gang.WaitingPodInfo
 
@@ -133,6 +137,15 @@ func (p *GPUSchedulingStateData) candidateGPUs(nodeName string) ([]*tfv1.GPU, bo
 	}
 	gpus, ok := p.NodeGPUs[nodeName]
 	return gpus, ok
+}
+
+// nodeScoreTraits is what NormalizeScore needs to know about a scored node.
+type nodeScoreTraits struct {
+	// reservedCapacity: the node runs on reserved capacity.
+	reservedCapacity bool
+	// indexOccupied: Score ranked the node last because another Pending pod
+	// holds this pod's index on it; it must stay last.
+	indexOccupied bool
 }
 
 type ProgressiveNodeNamesState struct {
@@ -179,6 +192,7 @@ func NewWithDeps(allocator *gpuallocator.GpuAllocator, indexAllocator *indexallo
 		}
 
 		allocator.SetMaxWorkerPerNode(target.MaxWorkerPerNode)
+		allocator.SetPreferReservedCapacity(target.GetPreferReservedCapacity())
 		return c, nil
 	}
 }
@@ -812,12 +826,16 @@ func (s *GPUFit) Score(
 	// Prefer nodes where this pod's index is not already occupied by another
 	// Pending pod. Returning 0 lowers the node's rank without rejecting it
 	// (avoiding Unschedulable / spurious autoscaler scale-up on single-node pools).
+	traits := nodeScoreTraits{reservedCapacity: utils.IsReservedCapacityNode(nodeInfo.Node().Labels)}
 	if s.indexAllocator != nil {
 		if index, err := utils.ParsePodIndexResourceClaim(pod); err == nil &&
 			s.indexAllocator.IsNodeIndexOccupiedByOther(pod, nodeInfo.Node().Name, index) {
+			traits.indexOccupied = true
+			scheduledState.nodeScoreTraits.Store(nodeInfo.Node().Name, traits)
 			return 0, nil
 		}
 	}
+	scheduledState.nodeScoreTraits.Store(nodeInfo.Node().Name, traits)
 	// normalize to 0-100, when node has more GPUs but filtered out,
 	// should consider it as 100 when strategy is compact_first, and consider as 0 when is low_load_first
 	sum := 0
@@ -835,6 +853,77 @@ func (s *GPUFit) Score(
 }
 
 func (s *GPUFit) ScoreExtensions() fwk.ScoreExtensions {
+	return s
+}
+
+// Scores of a scheduling cycle whose feasible nodes are a mix of reserved
+// capacity and other nodes. A reserved node gets reservedCapacityScoreBase plus
+// half of its placement score, a node of another kind a tenth of its placement
+// score. The gap between the two kinds is therefore at least 40 points before
+// the plugin weight, which the scores of other plugins (image locality,
+// balanced allocation) do not close by accident, while placement still orders
+// the reserved nodes among themselves. The order of the other nodes hardly
+// matters here: when no reserved node is feasible, the scores are not touched.
+const (
+	reservedCapacityScoreBase      = fwk.MaxScore / 2
+	reservedCapacityScoreDivisor   = 2
+	otherCapacityTypesScoreDivisor = 10
+)
+
+// NormalizeScore makes nodes on reserved capacity rank above the others.
+//
+// Reserved capacity is paid for whether it is used or not, while an on-demand
+// or spot node costs money only as long as it exists. Placing a Pod on a
+// reserved node whenever it fits there keeps the other nodes draining, so that
+// the compaction controller can give them back.
+//
+// It only acts when the scored nodes are a mix of reserved and other nodes.
+// With no reserved node, or nothing but reserved nodes, the scores are left
+// exactly as Score returned them.
+func (s *GPUFit) NormalizeScore(_ context.Context, state fwk.CycleState, pod *v1.Pod, scores fwk.NodeScoreList) *fwk.Status {
+	if !s.cfg.GetPreferReservedCapacity() || state == nil || !utils.IsTensorFusionWorker(pod) {
+		return nil
+	}
+	filterResult, err := state.Read(CycleStateGPUSchedulingResult)
+	if err != nil {
+		return nil
+	}
+	scheduledState, ok := filterResult.(*GPUSchedulingStateData)
+	if !ok {
+		return nil
+	}
+
+	traits := make([]nodeScoreTraits, len(scores))
+	hasReserved, hasOther := false, false
+	for i := range scores {
+		if value, ok := scheduledState.nodeScoreTraits.Load(scores[i].Name); ok {
+			traits[i] = value.(nodeScoreTraits)
+		}
+		switch {
+		case traits[i].indexOccupied:
+			// Ranked last whatever its capacity type; it is no reason to
+			// rescale the scores of the other nodes.
+		case traits[i].reservedCapacity:
+			hasReserved = true
+		default:
+			hasOther = true
+		}
+	}
+	if !hasReserved || !hasOther {
+		return nil
+	}
+	for i := range scores {
+		if traits[i].indexOccupied {
+			scores[i].Score = fwk.MinScore
+			continue
+		}
+		placement := min(max(scores[i].Score, fwk.MinScore), fwk.MaxScore)
+		if traits[i].reservedCapacity {
+			scores[i].Score = reservedCapacityScoreBase + placement/reservedCapacityScoreDivisor
+		} else {
+			scores[i].Score = placement / otherCapacityTypesScoreDivisor
+		}
+	}
 	return nil
 }
 
